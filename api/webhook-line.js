@@ -54,10 +54,10 @@ async function resolveLineAccessToken(cloudCfg, forceRefresh = false) {
   return '';
 }
 
-async function replyToLine(replyToken, accessToken, textMessage) {
+async function replyToLine(replyToken, accessToken, textMessage, cloudCfg) {
   if (!replyToken || !accessToken || !textMessage) return;
   try {
-    await fetch('https://api.line.me/v2/bot/message/reply', {
+    const res = await fetch('https://api.line.me/v2/bot/message/reply', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -73,6 +73,27 @@ async function replyToLine(replyToken, accessToken, textMessage) {
         ]
       })
     });
+    if (res.status === 401) {
+      const freshToken = await resolveLineAccessToken(cloudCfg || {}, true);
+      if (freshToken) {
+        await fetch('https://api.line.me/v2/bot/message/reply', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${freshToken}`
+          },
+          body: JSON.stringify({
+            replyToken: replyToken,
+            messages: [
+              {
+                type: 'text',
+                text: textMessage
+              }
+            ]
+          })
+        });
+      }
+    }
   } catch (err) {
     console.warn('LINE reply warning:', err);
   }
