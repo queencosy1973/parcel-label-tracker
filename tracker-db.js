@@ -518,7 +518,7 @@
     const allCleanLabels = deduplicateLabelScans(labelScans);
     const pendingLineScans = allCleanLabels.filter((ls) => ls && ls.approvalStatus === 'PENDING_LINE');
     const cleanLabels = allCleanLabels.filter((ls) => !ls || ls.approvalStatus !== 'PENDING_LINE');
-    const safeQrScans = Array.isArray(qrScans) ? qrScans.filter((s) => !s.isBlocked) : [];
+    const safeQrScans = Array.isArray(qrScans) ? qrScans.filter((s) => !s.isBlocked && !s.isPulledBack) : [];
 
     // 1. Index QR Scans by cleanTracking and by matchedOrderId
     const qrByTracking = new Map();
@@ -1781,7 +1781,7 @@ ${skuHintList}
           const batchDate = bid.replace('QC_PARCEL_DATA_', '');
           const scans = Array.isArray(parsed.scans) ? parsed.scans : [];
           for (const s of scans) {
-            if (!s || s.isBlocked) continue;
+            if (!s || s.isBlocked || s.isPulledBack) continue;
             const trk = normalizeTracking(s.cleanTracking || s.trackingId || '');
             if (trk && !seenQrTrackings.has(trk)) {
               seenQrTrackings.add(trk);
