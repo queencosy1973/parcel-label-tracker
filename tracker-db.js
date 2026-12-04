@@ -301,6 +301,7 @@
     if (/^SPXTH/i.test(clean)) return 'Shopee Xpress (SPX)';
     if (/^(THT|TH\d{9,}|TH[A-Z0-9]{8,})/i.test(clean)) return 'Flash Express';
     if (/^(66\d{12}|\d{14})$/.test(clean) && clean.startsWith('66')) return 'BEST Express';
+    if (/^330\d{12}$/.test(clean)) return 'BEST Express';
     if (/^(82\d{10}|61\d{10}|7\d{11}|JNT|JT)/i.test(clean)) return 'J&T Express';
     if (/^(KER|KEX|SDOF|SHP\d+)/i.test(clean)) return 'KEX Express';
     if (/^(LEX|LXAD)/i.test(clean)) return 'LEX (Lazada Express)';
@@ -423,6 +424,9 @@
         id: raw.id || `LBL-${Date.now()}-${Math.floor(Math.random() * 900 + 100)}`,
         trackingId: raw.trackingId ? String(raw.trackingId).trim() : cleanTrk,
         cleanTracking: cleanTrk,
+        referenceTrackingId: normalizeTracking(raw.referenceTrackingId || raw.parentTracking || ''),
+        masterWaybill: normalizeTracking(raw.masterWaybill || ''),
+        splitBoxLabel: String(raw.splitBoxLabel || '').trim(),
         orderId: raw.orderId ? String(raw.orderId).trim() : '',
         cleanOrderId: cleanOrd,
         carrier: detectCarrier(cleanTrk, raw.carrier),
@@ -467,6 +471,9 @@
           id: normalizedItem.hasCloudImage || normalizedItem.imageDataUrl ? normalizedItem.id : prev.id,
           trackingId: normalizedItem.trackingId || prev.trackingId,
           cleanTracking: cleanTrk || prev.cleanTracking,
+          referenceTrackingId: normalizedItem.referenceTrackingId || prev.referenceTrackingId || '',
+          masterWaybill: normalizedItem.masterWaybill || prev.masterWaybill || '',
+          splitBoxLabel: normalizedItem.splitBoxLabel || prev.splitBoxLabel || '',
           orderId: normalizedItem.orderId || prev.orderId,
           cleanOrderId: cleanOrd || prev.cleanOrderId,
           carrier: normalizedItem.carrier !== 'ไม่ระบุขนส่ง' ? normalizedItem.carrier : prev.carrier,
@@ -520,25 +527,36 @@
     const cleanLabels = allCleanLabels.filter((ls) => !ls || ls.approvalStatus !== 'PENDING_LINE');
     const safeQrScans = Array.isArray(qrScans) ? qrScans.filter((s) => !s.isBlocked && !s.isPulledBack) : [];
 
-    // 1. Index QR Scans by cleanTracking and by matchedOrderId
+    // Helper: derive Flash Express parent tracking from hyphenated sub-box (e.g. tH63039CEPV61d-1 -> TH63039CEPV61D)
+    const extractFlashParent = (rawVal) => {
+      const rawStr = String(rawVal || '').trim().toUpperCase();
+      const m = rawStr.match(/^(TH[A-Z0-9]{10,18})[\-\/_](\d{1,2})$/);
+      return m ? normalizeTracking(m[1]) : '';
+    };
+
+    // 1. Index QR Scans by cleanTracking, parentTracking (Admin split / Flash sub-box), and matchedOrderId
     const qrByTracking = new Map();
     const qrByOrderId = new Map();
     safeQrScans.forEach((qs) => {
       if (!qs) return;
       const trk = normalizeTracking(qs.cleanTracking || qs.trackingId || '');
+      const parentTrk = normalizeTracking(qs.parentTracking || '') || extractFlashParent(qs.trackingId);
       const ord = normalizeOrderId(qs.matchedOrderId || '');
       if (trk && !qrByTracking.has(trk)) qrByTracking.set(trk, qs);
+      if (parentTrk && !qrByTracking.has(parentTrk)) qrByTracking.set(parentTrk, qs);
       if (ord && !qrByOrderId.has(ord)) qrByOrderId.set(ord, qs);
     });
 
-    // 2. Index Label Photo Scans by cleanTracking, cleanOrderId, and 8-digit Order ID tail
+    // 2. Index Label Photo Scans by cleanTracking, referenceTrackingId (BEST "หมายเหตุ:"), cleanOrderId, and 8-digit Order ID tail
     const labelByTracking = new Map();
     const labelByOrderId = new Map();
     const labelByOrderTail = new Map();
     cleanLabels.forEach((ls) => {
       const trk = normalizeTracking(ls.cleanTracking || ls.trackingId || '');
+      const refTrk = normalizeTracking(ls.referenceTrackingId || ls.parentTracking || '') || extractFlashParent(ls.trackingId);
       const ord = normalizeOrderId(ls.cleanOrderId || ls.orderId || '');
       if (trk && !labelByTracking.has(trk)) labelByTracking.set(trk, ls);
+      if (refTrk && !labelByTracking.has(refTrk)) labelByTracking.set(refTrk, ls);
       if (ord && !labelByOrderId.has(ord)) labelByOrderId.set(ord, ls);
       if (ord && ord.length >= 10) {
         const tail = ord.slice(-8);
@@ -924,10 +942,15 @@ ${skuHintList}
      * Shopee Xpress (SPX): มักขึ้นต้นด้วย "SPXTH..." (เช่น SPXTH06812345678A)
      * Flash Express: มักขึ้นต้นด้วย "TH..." (เช่น TH010158A9123B หรือ THT...)
      * J&T Express: มักเป็นตัวเลข 12 หลัก (เช่น 821234567890 หรือ 61...)
-     * BEST Express: มักเป็นตัวเลข 14 หลักขึ้นต้นด้วย 66 (เช่น 66850123456789)
+     * BEST Express: มักเป็นตัวเลข 14 หลักขึ้นต้นด้วย 66 (เช่น 66850123456789) หรือกรณีใบแยกชิ้น BEST Inc. (1/2, 2/2) จะเป็นตัวเลข 15 หลักขึ้นต้นด้วย 330 (เช่น 330101962451001, 330101942451002)
      * KEX / Kerry Express: มักขึ้นต้นด้วย KEX..., KER..., SHP..., SDOF...
      * LEX (Lazada Express): มักขึ้นต้นด้วย LEX... หรือ LXAD...
      * ไปรษณีย์ไทย (EMS): เช่น ED123456789TH, JA...TH
+1.1 กรณีใบปะหน้าแยกชิ้นที่ขนส่งออกให้ใหม่ (สำคัญมาก! เช่น BEST Inc. ที่หัวใบเขียน "1/2" หรือ "2/2" และบาร์โค้ดเป็นเลข 330...001 / 330...002):
+   - ให้ใส่เลขใต้บาร์โค้ดแท่ง (เช่น 330101962451001) ลงใน "trackingId"
+   - **ต้องอ่านบรรทัด "หมายเหตุ:" (เช่น "หมายเหตุ: 66857237834109")** แล้วนำเลขพัสดุเดิม (66..., SPXTH..., TH...) มาใส่ใน "referenceTrackingId" ห้ามข้ามเด็ดขาด!
+   - อ่านบรรทัด "เวย์บิลหลัก:" (เช่น 330101982451000) ใส่ใน "masterWaybill" และอ่านป้ายกล่องบนหัวใบ (เช่น "1/2", "2/2") ใส่ใน "splitBoxLabel"
+   - หากเป็นใบ Flash Express แยกกล่องที่มีขีดท้าย เช่น TH63039CEPV61D-1 ให้ใส่เลขเต็มลงใน "trackingId" และใส่เลขแม่ "TH63039CEPV61D" ลงใน "referenceTrackingId"
 2. ชื่อขนส่ง (carrier):
    - ระบุชื่อขนส่งจากโลโก้หรือหัวใบปะหน้า เช่น "Shopee Xpress (SPX)", "Flash Express", "J&T Express", "KEX Express", "LEX (Lazada Express)", "BEST Express", "ไปรษณีย์ไทย"
 3. เลขคำสั่งซื้อ (orderId) และช่องทางขาย (platform):
@@ -942,7 +965,10 @@ ${skuHintList}
 
 ตอบกลับมาเป็น JSON Object เท่านั้น ตามโครงสร้างนี้:
 {
-  "trackingId": "เลขพัสดุตัวพิมพ์ใหญ่ติดกันไม่มีเว้นวรรค",
+  "trackingId": "เลขพัสดุตัวพิมพ์ใหญ่ติดกันไม่มีเว้นวรรค (เลขใต้บาร์โค้ดหลัก)",
+  "referenceTrackingId": "เลขพัสดุเดิมจากบรรทัด 'หมายเหตุ:' บนใบแยกชิ้นของขนส่ง เช่น 66857237834109 (ถ้าไม่มีให้เป็นค่าว่าง)",
+  "masterWaybill": "เลขเวย์บิลหลักบนใบแยกชิ้น เช่น 330101982451000 (ถ้าไม่มีให้เป็นค่าว่าง)",
+  "splitBoxLabel": "ลำดับกล่องบนหัวใบแยกชิ้น เช่น 1/2 หรือ 2/2 (ถ้าไม่มีให้เป็นค่าว่าง)",
   "orderId": "หมายเลขคำสั่งซื้อ (ถ้ามีบนใบปะหน้า)",
   "carrier": "ชื่อขนส่ง",
   "platform": "Shopee | TikTok Shop | Lazada | เพจร้าน",
@@ -973,7 +999,25 @@ ${skuHintList}
 
   function normalizeExtractedLabelData(rawParsed) {
     const p = rawParsed || {};
-    const cleanTrk = normalizeTracking(p.trackingId || p.tracking_id || p.trackingNumber || '');
+    const rawTrkStr = String(p.trackingId || p.tracking_id || p.trackingNumber || '').trim();
+    const cleanTrk = normalizeTracking(rawTrkStr);
+    let cleanRefTrk = normalizeTracking(p.referenceTrackingId || p.reference_tracking_id || p.remarkTracking || '');
+    // Fallback: extract original 66... / SPXTH... / TH... from notes if Gemini wrote it in notes
+    if (!cleanRefTrk && p.notes) {
+      const mNote = String(p.notes).match(/\b(66\d{12,14}|SPXTH[A-Z0-9]{8,16}|TH[A-Z0-9]{10,16})\b/i);
+      if (mNote && normalizeTracking(mNote[1]) !== cleanTrk) {
+        cleanRefTrk = normalizeTracking(mNote[1]);
+      }
+    }
+    // Fallback: derive Flash Express parent from hyphenated TH...-1 / TH...-2
+    if (!cleanRefTrk && rawTrkStr) {
+      const mFlash = rawTrkStr.toUpperCase().match(/^(TH[A-Z0-9]{10,18})[\-\/_](\d{1,2})$/);
+      if (mFlash) cleanRefTrk = normalizeTracking(mFlash[1]);
+    }
+    if (cleanRefTrk === cleanTrk) cleanRefTrk = '';
+
+    const masterWaybill = normalizeTracking(p.masterWaybill || p.master_waybill || '');
+    const splitBoxLabel = String(p.splitBoxLabel || p.split_box_label || '').trim();
     const cleanOrd = normalizeOrderId(p.orderId || p.order_id || p.orderSn || '');
     const carrier = detectCarrier(cleanTrk, p.carrier || '');
     const platform = detectPlatform(cleanOrd, p.platform || '', carrier);
@@ -984,6 +1028,9 @@ ${skuHintList}
     return {
       trackingId: cleanTrk,
       cleanTracking: cleanTrk,
+      referenceTrackingId: cleanRefTrk,
+      masterWaybill: masterWaybill,
+      splitBoxLabel: splitBoxLabel,
       orderId: cleanOrd,
       cleanOrderId: cleanOrd,
       carrier: carrier,
@@ -1077,7 +1124,10 @@ ${skuHintList}
 ${skuHintList}
 
 หากเป็น "PARCEL_LABEL" ให้สกัดข้อมูลใบปะหน้าพัสดุ:
-- trackingId (ตัวอักษร/ตัวเลขใต้บาร์โค้ดห้ามเว้นวรรค เช่น 6677..., SPXTH..., TH..., 82...)
+- trackingId (ตัวอักษร/ตัวเลขใต้บาร์โค้ดหลัก ห้ามเว้นวรรค เช่น 6677..., SPXTH..., TH..., 82..., หรือ 330...001 / 330...002 กรณีใบแยกชิ้น BEST Inc.)
+- referenceTrackingId (สำคัญมาก! หากเป็นใบแยกชิ้นที่ขนส่ง BEST Inc. ออกให้ใหม่ เช่น หัวใบมี 1/2 หรือ 2/2 และบาร์โค้ดเป็น 330... ให้ดูบรรทัด "หมายเหตุ:" เช่น "หมายเหตุ: 66857237834109" แล้วดึงเลขพัสดุเดิมนั้นมาใส่ที่นี่! หรือถ้าเป็น Flash TH...-1 ให้ใส่เลขแม่ TH... ที่นี่)
+- masterWaybill (เลข "เวย์บิลหลัก:" เช่น 330101982451000 ถ้ามีบนใบแยกชิ้น)
+- splitBoxLabel (ป้ายลำดับกล่องบนหัวใบ เช่น "1/2", "2/2" ถ้ามี)
 - orderId (เลขคำสั่งซื้อ เช่น 586..., 261...)
 - carrier (ชื่อขนส่ง เช่น BEST Express, Shopee Xpress (SPX), Flash Express, J&T Express, KEX Express)
 - platform (TikTok Shop, Shopee, Lazada, เพจร้าน)
@@ -1093,7 +1143,10 @@ ${skuHintList}
 ตอบกลับมาเป็น JSON Object เท่านั้น ตามโครงสร้างนี้:
 {
   "imageCategory": "PARCEL_LABEL | TRUCK_CLOSING | OTHER",
-  "trackingId": "เลขพัสดุ (เฉพาะ PARCEL_LABEL)",
+  "trackingId": "เลขพัสดุใต้บาร์โค้ดหลัก (เฉพาะ PARCEL_LABEL)",
+  "referenceTrackingId": "เลขพัสดุเดิมจากบรรทัด 'หมายเหตุ:' บนใบแยกชิ้นของขนส่ง เช่น 66857237834109 (ถ้าไม่มีให้ว่าง)",
+  "masterWaybill": "เลขเวย์บิลหลัก เช่น 330101982451000 (ถ้าไม่มีให้ว่าง)",
+  "splitBoxLabel": "ลำดับกล่อง เช่น 1/2 หรือ 2/2 (ถ้าไม่มีให้ว่าง)",
   "orderId": "เลขคำสั่งซื้อ (เฉพาะ PARCEL_LABEL)",
   "carrier": "ชื่อขนส่ง",
   "platform": "Shopee | TikTok Shop | Lazada | เพจร้าน",
@@ -1938,25 +1991,38 @@ ${skuHintList}
     let targetData = todayData;
 
     const cleanTrk = normalizeTracking(extractedData.trackingId || '');
+    const cleanRefTrk = normalizeTracking(extractedData.referenceTrackingId || '');
     const cleanOrd = normalizeOrderId(extractedData.orderId || '');
 
     const matchInData = (dataObj) => {
       if (!dataObj) return { order: null, qrScan: null };
-      const ord = dataObj.orders.find((o) =>
-        (cleanTrk && normalizeTracking(o.cleanTracking || o.trackingId) === cleanTrk) ||
-        (cleanOrd && normalizeOrderId(o.orderId) === cleanOrd)
-      ) || null;
-      const qr = dataObj.qrScans.find((s) =>
-        (cleanTrk && normalizeTracking(s.cleanTracking || s.trackingId) === cleanTrk) ||
-        (cleanOrd && normalizeOrderId(s.matchedOrderId) === cleanOrd)
-      ) || null;
+      const allOrdersPool = [...(dataObj.orders || []), ...(dataObj.qrSystemOrders || [])];
+      const ord = allOrdersPool.find((o) => {
+        const oTrk = normalizeTracking(o.cleanTracking || o.trackingId);
+        const oOrd = normalizeOrderId(o.orderId);
+        return (
+          (cleanTrk && oTrk === cleanTrk) ||
+          (cleanRefTrk && oTrk === cleanRefTrk) ||
+          (cleanOrd && oOrd === cleanOrd)
+        );
+      }) || null;
+      const qr = (dataObj.qrScans || []).find((s) => {
+        const sTrk = normalizeTracking(s.cleanTracking || s.trackingId);
+        const sParent = normalizeTracking(s.parentTracking || '');
+        const sOrd = normalizeOrderId(s.matchedOrderId);
+        return (
+          (cleanTrk && sTrk === cleanTrk) ||
+          (cleanRefTrk && (sTrk === cleanRefTrk || sParent === cleanRefTrk)) ||
+          (cleanOrd && sOrd === cleanOrd)
+        );
+      }) || null;
       return { order: ord, qrScan: qr };
     };
 
     let matched = matchInData(todayData);
 
     // If not found in today's orders/QR scans and user didn't force a specific date, check yesterday
-    if (!matched.order && !matched.qrScan && !options.strictDate && (cleanTrk || cleanOrd)) {
+    if (!matched.order && !matched.qrScan && !options.strictDate && (cleanTrk || cleanRefTrk || cleanOrd)) {
       const yesterday = adjustDateString(today, -1);
       const yestData = await syncDailyDataFromCloud(yesterday, customUrl, customKey);
       const yestMatch = matchInData(yestData);
@@ -2007,6 +2073,9 @@ ${skuHintList}
       fileName: options.fileName || (existingScan ? existingScan.fileName : '') || '',
       trackingId: cleanTrk || (matched.order ? matched.order.trackingId : '') || '',
       cleanTracking: cleanTrk || (matched.order ? normalizeTracking(matched.order.trackingId) : '') || '',
+      referenceTrackingId: cleanRefTrk || '',
+      masterWaybill: normalizeTracking(extractedData.masterWaybill || ''),
+      splitBoxLabel: String(extractedData.splitBoxLabel || '').trim(),
       orderId: extractedData.orderId || (matched.order ? matched.order.orderId : '') || (matched.qrScan ? matched.qrScan.matchedOrderId : '') || '',
       cleanOrderId: cleanOrd || (matched.order ? normalizeOrderId(matched.order.orderId) : '') || '',
       carrier: detectCarrier(cleanTrk, extractedData.carrier || (matched.order ? matched.order.carrier : '')),
@@ -2038,6 +2107,12 @@ ${skuHintList}
     const updatedList = deduplicateLabelScans([...targetData.labelScans, newScanObj]);
     await saveLabelScansToCloud(effectiveScanDate, updatedList, senderName, customUrl, customKey);
 
+    // 3b. Bridge to QC_SPLIT_PAIRINGS if this split-parcel photo is APPROVED & references a real non-cancelled order
+    let splitPairingSynced = false;
+    if (resolvedApproval === 'APPROVED' && newScanObj.cleanTracking && newScanObj.referenceTrackingId && matched.order && !matched.order.isCancelled) {
+      splitPairingSynced = await syncApprovedSplitPairingToCloud(newScanObj, matched.order, senderName, customUrl, customKey);
+    }
+
     // 4. Determine 3-Way Verification Result for instant LINE Bot reply / UI feedback
     const hasOrder = Boolean(matched.order);
     const hasQr = Boolean(matched.qrScan);
@@ -2054,6 +2129,7 @@ ${skuHintList}
       duplicateCount: newDupCount,
       hasOrder,
       hasQr,
+      splitPairingSynced,
       threeWayStatus,
       matchedOrder: matched.order,
       matchedQrScan: matched.qrScan
@@ -2061,7 +2137,131 @@ ${skuHintList}
   }
 
   /**
+   * Anti-Fraud OCR-to-FastScan Bridge:
+   * When a trusted admin approves a split-parcel label photo (e.g. BEST 330...001 with "หมายเหตุ: 66857237834109"),
+   * validates same BEST waybill group + qty cap + non-cancelled parent order, and syncs to QC_SPLIT_PAIRINGS
+   * so Fast Scan & daily-parcel-checker recognize it immediately with the LINE photo as evidence!
+   */
+  function parseBestSplitCode(raw) {
+    const clean = normalizeTracking(raw);
+    const m = clean.match(/^(330\d{3})(\d{2})(\d{4})(\d{3})$/);
+    if (!m) return null;
+    const boxIndex = parseInt(m[4], 10);
+    if (boxIndex < 1 || boxIndex > 50) return null;
+    return { clean, groupSignature: `${m[1]}:${m[3]}`, boxIndex };
+  }
+
+  async function syncApprovedSplitPairingToCloud(scanObj, matchedOrder, approvedBy = 'แอดมิน', customUrl, customKey) {
+    try {
+      const childTrk = normalizeTracking(scanObj.cleanTracking || scanObj.trackingId || '');
+      const parentTrk = normalizeTracking(scanObj.referenceTrackingId || '');
+      if (!childTrk || !parentTrk || childTrk === parentTrk) return false;
+      // Only bridge split-parcel child labels (e.g. BEST 330...001/002)
+      const bestInfo = parseBestSplitCode(childTrk);
+      if (!bestInfo) return false;
+      if (matchedOrder && matchedOrder.isCancelled) return false;
+
+      // 1. Fetch existing QC_SPLIT_PAIRINGS from Supabase
+      let existingPairings = [];
+      let adminPin = '1973';
+      try {
+        const res = await supabaseRequest('production_batches?batch_id=eq.QC_SPLIT_PAIRINGS', { method: 'GET' }, customUrl, customKey);
+        if (res.ok) {
+          const rows = await res.json();
+          if (Array.isArray(rows) && rows[0] && rows[0].items_json) {
+            const parsed = typeof rows[0].items_json === 'string' ? JSON.parse(rows[0].items_json) : rows[0].items_json;
+            if (Array.isArray(parsed.pairings)) existingPairings = parsed.pairings;
+            if (parsed.adminPin) adminPin = parsed.adminPin;
+          }
+        }
+      } catch (e) {}
+
+      // Anti-fraud check: child cannot already belong to a DIFFERENT parent order
+      const conflictingOwner = existingPairings.find((p) =>
+        p && normalizeTracking(p.parentTracking) !== parentTrk &&
+        Array.isArray(p.childTrackings) && p.childTrackings.includes(childTrk)
+      );
+      if (conflictingOwner) return false;
+
+      const maxQty = Math.max(2, parseInt(matchedOrder && matchedOrder.qty, 10) || 2);
+      const existingIdx = existingPairings.findIndex((p) => p && normalizeTracking(p.parentTracking) === parentTrk);
+
+      if (existingIdx !== -1) {
+        const prev = existingPairings[existingIdx];
+        const prevChildren = Array.isArray(prev.childTrackings) ? [...prev.childTrackings] : [];
+        if (!prevChildren.includes(childTrk)) {
+          // Enforce same BEST waybill group & qty cap
+          if (prev.groupSignature && prev.groupSignature !== bestInfo.groupSignature) return false;
+          if (prevChildren.length >= Math.max(maxQty, prev.expectedQty || 2)) return false;
+          prevChildren.push(childTrk);
+          prevChildren.sort();
+          existingPairings[existingIdx] = Object.assign({}, prev, {
+            childTrackings: prevChildren,
+            groupSignature: prev.groupSignature || bestInfo.groupSignature,
+            pairedBy: `LINE OCR + อนุมัติโดย ${approvedBy}`,
+            pairedAt: new Date().toISOString(),
+            hasEvidencePhoto: true,
+            evidenceImageId: prev.evidenceImageId || scanObj.id
+          });
+        } else {
+          return true; // Already paired
+        }
+      } else {
+        existingPairings.unshift({
+          id: 'PAIR-OCR-' + Date.now(),
+          parentTracking: parentTrk,
+          rawParentTracking: (matchedOrder && matchedOrder.trackingId) || parentTrk,
+          orderId: (matchedOrder && matchedOrder.orderId) || scanObj.orderId || '',
+          sku: (matchedOrder && matchedOrder.sku) || scanObj.sku || '',
+          platform: (matchedOrder && matchedOrder.platform) || scanObj.platform || 'Shopee',
+          carrier: 'BEST Express',
+          shipDate: (matchedOrder && matchedOrder.shipDate) || scanObj.scanDate || getTodayString(),
+          expectedQty: maxQty,
+          childTrackings: [childTrk],
+          groupSignature: bestInfo.groupSignature,
+          pairedBy: `LINE OCR + อนุมัติโดย ${approvedBy}`,
+          pairedAt: new Date().toISOString(),
+          hasEvidencePhoto: true,
+          evidenceImageId: scanObj.id
+        });
+      }
+
+      const payload = {
+        batch_id: 'QC_SPLIT_PAIRINGS',
+        batch_name: 'Admin Split-Parcel Pairings (Anti-Fraud Pair-Lock)',
+        source: 'DAILY_PARCEL_SPLIT_PAIRINGS',
+        status: 'COMPLETED',
+        total_skus: existingPairings.length,
+        total_units: existingPairings.reduce((s, p) => s + ((p.childTrackings || []).length), 0),
+        total_material_cost: 0,
+        imported_by: `LINE OCR (${approvedBy})`,
+        items_json: JSON.stringify({
+          pairings: existingPairings.slice(0, 2000),
+          adminPin: adminPin,
+          updatedAt: new Date().toISOString(),
+          updatedBy: `LINE OCR (${approvedBy})`
+        })
+      };
+      const putRes = await supabaseRequest(
+        'production_batches?on_conflict=batch_id',
+        {
+          method: 'POST',
+          headers: { 'Prefer': 'resolution=merge-duplicates,return=minimal' },
+          body: JSON.stringify(payload)
+        },
+        customUrl,
+        customKey
+      );
+      return putRes.ok;
+    } catch (e) {
+      console.warn('syncApprovedSplitPairingToCloud error:', e);
+      return false;
+    }
+  }
+
+  /**
    * Approves one or multiple Pending LINE Label Scans so they immediately appear on Tab 1 Dashboard
+   * AND automatically bridges approved BEST split-parcel photos (with หมายเหตุ: parent tracking) to QC_SPLIT_PAIRINGS!
    */
   async function approvePendingLineScans(date, scanIds = [], approvedBy = 'แอดมิน', customUrl, customKey) {
     const targetDate = date || getTodayString();
@@ -2069,20 +2269,35 @@ ${skuHintList}
     const idSet = new Set(Array.isArray(scanIds) ? scanIds : []);
     const approveAll = idSet.size === 0;
     const nowIso = new Date().toISOString();
+    const allOrdersPool = [...(dailyData.orders || []), ...(dailyData.qrSystemOrders || [])];
+    const newlyApprovedSplits = [];
 
     const updatedScans = (dailyData.labelScans || []).map((s) => {
       if (!s) return s;
       if (s.approvalStatus === 'PENDING_LINE' && (approveAll || idSet.has(s.id))) {
-        return Object.assign({}, s, {
+        const nextObj = Object.assign({}, s, {
           approvalStatus: 'APPROVED',
           approvedBy: approvedBy,
           approvedAt: nowIso
         });
+        if (nextObj.cleanTracking && nextObj.referenceTrackingId) {
+          newlyApprovedSplits.push(nextObj);
+        }
+        return nextObj;
       }
       return s;
     });
 
     await saveLabelScansToCloud(targetDate, updatedScans, approvedBy, customUrl, customKey);
+
+    for (const sp of newlyApprovedSplits) {
+      const refTrk = normalizeTracking(sp.referenceTrackingId);
+      const matchedOrd = allOrdersPool.find((o) => normalizeTracking(o.cleanTracking || o.trackingId) === refTrk) || null;
+      if (matchedOrd && !matchedOrd.isCancelled) {
+        await syncApprovedSplitPairingToCloud(sp, matchedOrd, approvedBy, customUrl, customKey);
+      }
+    }
+
     return updatedScans;
   }
 

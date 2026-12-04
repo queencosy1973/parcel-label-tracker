@@ -278,7 +278,10 @@ module.exports = async function handler(req, res) {
                   ? `⚠️ แจ้งเตือน: รูปใบลาเบลซ้ำ! (รอบที่ ${(recordResult.duplicateCount || 1) + 1})`
                   : `📦 รับรูปใบปะหน้าพัสดุเข้าคิวตรวจสอบสำเร็จ!`,
                 `━━━━━━━━━━━━━━`,
-                `🔢 เลขพัสดุ: ${scan.trackingId || 'อ่านไม่ชัด (รอตรวจบนเว็บ)'}`,
+                `🔢 เลขพัสดุ: ${scan.trackingId || 'อ่านไม่ชัด (รอตรวจบนเว็บ)'}${scan.splitBoxLabel ? ` (กล่อง ${scan.splitBoxLabel})` : ''}`,
+                scan.referenceTrackingId
+                  ? `🔗 อ้างอิงเลขเดิม (หมายเหตุ): ${scan.referenceTrackingId}`
+                  : null,
                 `🚚 ขนส่ง: ${scan.carrier || '-'} (${scan.platform || 'ทั่วไป'})`,
                 `🧾 Order ID: ${scan.orderId || '-'}`,
                 `🛋 สินค้า: ${scan.sku || '-'} (x${scan.qty || 1} ชิ้น)`,
@@ -287,6 +290,9 @@ module.exports = async function handler(req, res) {
                   : null,
                 `━━━━━━━━━━━━━━`,
                 pendingNotice,
+                recordResult.splitPairingSynced
+                  ? `🔒 จับคู่ใบแยกชิ้นเชื่อมไปยัง Fast Scan / Daily Parcel เรียบร้อยแล้ว!`
+                  : null,
                 qrStatusLine,
                 orderStatusLine,
                 dedupNotice
