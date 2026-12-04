@@ -2130,6 +2130,22 @@ ${skuHintList}
       }
     }
 
+    // If still not found in today/yesterday, check recent cross-day orders (already in memory — zero extra fetch)
+    if (!matched.order && todayData && todayData.allDays && Array.isArray(todayData.allDays.orders) && (cleanTrk || cleanRefTrk || cleanOrd)) {
+      const crossOrd = todayData.allDays.orders.find((o) => {
+        const oTrk = normalizeTracking(o.cleanTracking || o.trackingId);
+        const oOrd = normalizeOrderId(o.orderId);
+        return (
+          (cleanTrk && oTrk === cleanTrk) ||
+          (cleanRefTrk && oTrk === cleanRefTrk) ||
+          (cleanOrd && oOrd === cleanOrd)
+        );
+      }) || null;
+      if (crossOrd) {
+        matched = { order: crossOrd, qrScan: matched.qrScan };
+      }
+    }
+
     // Check if this tracking/order was already photographed (Deduplication & Duplicate Alerting!)
     const existingScan = targetData.labelScans.find((ls) =>
       (cleanTrk && ls.cleanTracking === cleanTrk) ||
@@ -2154,10 +2170,15 @@ ${skuHintList}
       duplicateHistory = [...baseHist, { time: nowTime, sender: senderName, fileName: options.fileName || '' }];
     }
 
-    const defaultApproval = options.approvalStatus || (sourceChannel === 'LINE_GROUP' ? 'PENDING_LINE' : 'APPROVED');
-    const resolvedApproval = existingScan && existingScan.approvalStatus === 'APPROVED'
-      ? 'APPROVED'
-      : defaultApproval;
+    const requestedMode = options.approvalStatus || (sourceChannel === 'LINE_GROUP' ? 'SMART_AUTO' : 'APPROVED');
+    const approvalDecision = resolveSmartApprovalStatus({
+      requestedMode,
+      existingApproval: existingScan ? existingScan.approvalStatus : '',
+      matchedOrder: matched.order,
+      cleanTrk,
+      cleanRefTrk
+    });
+    const resolvedApproval = approvalDecision.approvalStatus;
 
     const newScanObj = {
       id: scanId,
@@ -2167,6 +2188,9 @@ ${skuHintList}
       duplicateCount: newDupCount,
       duplicateHistory: duplicateHistory,
       approvalStatus: resolvedApproval,
+      approvedBy: approvalDecision.smartAutoApproved ? 'Smart Auto-Approve (ตรงออเดอร์จริง)' : (existingScan ? existingScan.approvedBy || '' : ''),
+      approvedAt: approvalDecision.smartAutoApproved ? new Date().toISOString() : (existingScan ? existingScan.approvedAt || '' : ''),
+      pendingReason: approvalDecision.pendingReason || '',
       fileName: options.fileName || (existingScan ? existingScan.fileName : '') || '',
       trackingId: cleanTrk || (matched.order ? matched.order.trackingId : '') || '',
       cleanTracking: cleanTrk || (matched.order ? normalizeTracking(matched.order.trackingId) : '') || '',
@@ -2227,10 +2251,45 @@ ${skuHintList}
       hasOrder,
       hasQr,
       splitPairingSynced,
+      smartAutoApproved: approvalDecision.smartAutoApproved,
+      pendingReason: approvalDecision.pendingReason,
       threeWayStatus,
       matchedOrder: matched.order,
       matchedQrScan: matched.qrScan
     };
+  }
+
+  /**
+   * Smart Auto-Approve Decision Engine:
+   * - Auto-approves LINE label photos that strictly match a real, non-cancelled order (including BEST split "หมายเหตุ:")
+   * - Holds unreadable, unmatched, or cancelled orders in PENDING_LINE for owner/admin inspection!
+   */
+  function resolveSmartApprovalStatus({ requestedMode, existingApproval, matchedOrder, cleanTrk, cleanRefTrk }) {
+    if (existingApproval === 'APPROVED') {
+      return { approvalStatus: 'APPROVED', smartAutoApproved: false, pendingReason: '' };
+    }
+    if (requestedMode === 'APPROVED') {
+      return { approvalStatus: 'APPROVED', smartAutoApproved: false, pendingReason: '' };
+    }
+    if (requestedMode === 'PENDING_LINE') {
+      return { approvalStatus: 'PENDING_LINE', smartAutoApproved: false, pendingReason: 'รอแอดมินตรวจสอบ' };
+    }
+    // SMART_AUTO mode
+    const hasReadableTrk = Boolean(cleanTrk || cleanRefTrk);
+    if (!hasReadableTrk) {
+      return { approvalStatus: 'PENDING_LINE', smartAutoApproved: false, pendingReason: 'AI อ่านเลขพัสดุไม่ชัด' };
+    }
+    if (!matchedOrder) {
+      return { approvalStatus: 'PENDING_LINE', smartAutoApproved: false, pendingReason: 'ไม่พบในไฟล์คำสั่งซื้อ (กักตรวจกันลาเบลแปลกปลอม)' };
+    }
+    const isCancelled = Boolean(
+      matchedOrder.isCancelled ||
+      /ยกเลิก|cancel|unpaid|ยังไม่ชำระ|void/i.test(String(matchedOrder.orderStatus || ''))
+    );
+    if (isCancelled) {
+      return { approvalStatus: 'PENDING_LINE', smartAutoApproved: false, pendingReason: '🚨 ออเดอร์ถูกยกเลิกแล้ว!' };
+    }
+    return { approvalStatus: 'APPROVED', smartAutoApproved: true, pendingReason: '' };
   }
 
   /**
@@ -3592,6 +3651,7 @@ ${skuHintList}
     deleteLabelImageFromCloud,
     syncDailyDataFromCloud,
     recordIncomingLabelScan,
+    resolveSmartApprovalStatus,
     approvePendingLineScans,
     saveTruckLogsToCloud,
     recordIncomingTruckLog,

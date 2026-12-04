@@ -198,7 +198,7 @@ module.exports = async function handler(req, res) {
           };
         }
 
-        const lineApprovalMode = cloudCfg.lineBotPendingMode === false ? 'APPROVED' : 'PENDING_LINE';
+        const lineApprovalMode = cloudCfg.lineBotPendingMode === false ? 'APPROVED' : 'SMART_AUTO';
         const lineSilentMode = Boolean(cloudCfg.lineBotSilentMode);
 
         // -------------------------------------------------------------------
@@ -258,8 +258,10 @@ module.exports = async function handler(req, res) {
           : `❓ ยังไม่พบในไฟล์คำสั่งซื้อ (รอแอดมินตรวจสอบบนหน้าเว็บ)`;
 
         const pendingNotice = scan.approvalStatus === 'PENDING_LINE'
-          ? `⏳ สถานะ: เข้าคิว "รอแอดมินกดยืนยัน (Pending)" บนหน้าเว็บ`
-          : `✅ สถานะ: บันทึกขึ้นแดชบอร์ดเรียบร้อย`;
+          ? `⏳ สถานะ: กักไว้รอตรวจสอบ (${recordResult.pendingReason || 'ไม่พบในไฟล์คำสั่งซื้อ'})`
+          : (recordResult.smartAutoApproved
+            ? `✅ สถานะ: อนุมัติ & จับคู่ 3 ทางอัตโนมัติแล้ว (ตรงออเดอร์จริง)`
+            : `✅ สถานะ: บันทึกขึ้นแดชบอร์ดเรียบร้อย`);
 
         const dedupNotice = recordResult.isUpdatedExisting
           ? `⚠️ แจ้งเตือนใบลาเบลซ้ำ! เลขพัสดุ ${scan.trackingId} เคยส่งมาแล้วเมื่อ ${scan.firstScanTime || '-'} (สแกนซ้ำรอบที่ ${(recordResult.duplicateCount || 1) + 1})`
