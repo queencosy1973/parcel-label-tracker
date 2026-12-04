@@ -14,6 +14,7 @@
   const state = {
     activeTab: 'tab-dashboard',
     activeDate: TrackerDB.getTodayString(),
+    viewMode: 'daily', // 'daily' (เฉพาะวันที่เลือก — default) | 'all' (สะสมรวมทุกวัน)
 
     // Daily data for activeDate
     qrSystemOrders: [],
@@ -23,6 +24,9 @@
     labelScans: [],
     truckLogs: [],
     reconciled: { items: [], pendingLineScans: [], summary: {} },
+    dailyOnly: null,
+    allDays: null,
+    dailyBreakdown: [],
 
     // Tab 1 Filters
     dashboardFilter: 'ALL',
@@ -143,7 +147,7 @@
     updateSyncBadge('syncing');
     try {
       const [daily, returnRecords, globalOrderIndex] = await Promise.all([
-        TrackerDB.syncDailyDataFromCloud(state.activeDate),
+        TrackerDB.syncDailyDataFromCloud(state.activeDate, undefined, undefined, { viewMode: state.viewMode }),
         TrackerDB.fetchGlobalReturnsFromCloud(),
         TrackerDB.fetchAllUploadedOrdersIndexFromCloud()
       ]);
@@ -154,6 +158,9 @@
       state.labelScans = daily.labelScans;
       state.truckLogs = daily.truckLogs || [];
       state.reconciled = daily.reconciled;
+      state.dailyOnly = daily.dailyOnly || null;
+      state.allDays = daily.allDays || null;
+      state.dailyBreakdown = Array.isArray(daily.dailyBreakdown) ? daily.dailyBreakdown : [];
 
       state.returnRecords = returnRecords;
       state.globalOrderIndex = globalOrderIndex;
@@ -238,6 +245,46 @@
 
     $('btn-sync-now')?.addEventListener('click', () => {
       refreshActiveDateData(true);
+    });
+
+    // View Mode Switcher: Daily (เฉพาะวันที่เลือก) vs All-Days Cumulative
+    const applyViewModeUi = (mode) => {
+      state.viewMode = mode === 'all' ? 'all' : 'daily';
+      const btnDaily = $('btn-view-daily');
+      const btnAll = $('btn-view-all');
+      if (btnDaily && btnAll) {
+        if (state.viewMode === 'daily') {
+          btnDaily.className = 'px-2.5 py-1 text-[11px] font-bold rounded-lg bg-emerald-600 text-white shadow transition cursor-pointer';
+          btnAll.className = 'px-2.5 py-1 text-[11px] font-semibold rounded-lg text-slate-300 hover:bg-slate-700 transition cursor-pointer';
+        } else {
+          btnAll.className = 'px-2.5 py-1 text-[11px] font-bold rounded-lg bg-indigo-600 text-white shadow transition cursor-pointer';
+          btnDaily.className = 'px-2.5 py-1 text-[11px] font-semibold rounded-lg text-slate-300 hover:bg-slate-700 transition cursor-pointer';
+        }
+      }
+      const bucket = state.viewMode === 'all' ? state.allDays : state.dailyOnly;
+      if (bucket) {
+        state.orders = bucket.orders || [];
+        state.extraOrders = bucket.orders || [];
+        state.labelScans = bucket.labelScans || [];
+        state.reconciled = bucket.reconciled || { items: [], pendingLineScans: [], summary: {} };
+        renderAll();
+      } else {
+        refreshActiveDateData(false);
+      }
+    };
+
+    $('btn-view-daily')?.addEventListener('click', () => {
+      applyViewModeUi('daily');
+      showToast(`📅 โหมดรายวัน: แสดงเฉพาะข้อมูลวันที่ ${TrackerDB.formatThaiDateDisplay(state.activeDate)}`);
+    });
+
+    $('btn-view-all')?.addEventListener('click', () => {
+      applyViewModeUi('all');
+      showToast('📚 โหมดรวมทุกวัน: แสดงข้อมูลสะสมทั้งหมดทุกวัน');
+    });
+
+    $('btn-toggle-daily-breakdown')?.addEventListener('click', () => {
+      $('daily-breakdown-body')?.classList.toggle('hidden');
     });
 
     const staffInput = $('input-staff-name');
@@ -358,8 +405,22 @@
 
   function renderAll() {
     const thaiDate = TrackerDB.formatThaiDateDisplay(state.activeDate);
-    if ($('lbl-dashboard-date')) $('lbl-dashboard-date').textContent = `${thaiDate} (${state.activeDate})`;
+    if ($('lbl-dashboard-date')) {
+      $('lbl-dashboard-date').textContent = state.viewMode === 'all'
+        ? `สะสมรวมทุกวัน (อ้างอิง ${thaiDate})`
+        : `${thaiDate} (${state.activeDate}) — เฉพาะวันนี้`;
+    }
     if ($('lbl-followup-selected-date')) $('lbl-followup-selected-date').textContent = thaiDate;
+
+    const exportBtn = $('btn-export-dashboard-excel');
+    if (exportBtn) {
+      const span = exportBtn.querySelector('span');
+      if (span) {
+        span.textContent = state.viewMode === 'all'
+          ? '📥 ดึงรีพอร์ต Excel (รวมทุกวัน)'
+          : `📥 ดึงรีพอร์ต Excel (${thaiDate})`;
+      }
+    }
 
     const s = state.reconciled.summary || {};
     if ($('tab-badge-recheck')) $('tab-badge-recheck').textContent = (s.totalItems || 0).toLocaleString();
@@ -368,6 +429,7 @@
     if ($('tab-badge-returns')) $('tab-badge-returns').textContent = (state.returnRecords.length || 0).toLocaleString();
 
     renderDashboardKPIs();
+    renderDailyBreakdownTable();
     updateDashboardCarrierDropdown();
     renderDashboardTable();
     renderAiQueueTab();
@@ -3097,6 +3159,102 @@
     ];
 
     XLSX.utils.book_append_sheet(wb, ws, 'Parcel_Label_Tracker');
-    XLSX.writeFile(wb, `QueenCosy_Parcel_Tracker_${fileSuffix || state.activeDate}.xlsx`);
+
+    // Also include a Daily Summary Breakdown sheet when available
+    if (Array.isArray(state.dailyBreakdown) && state.dailyBreakdown.length > 0) {
+      const summaryRows = state.dailyBreakdown.map((d) => ({
+        'วันที่': d.date,
+        'วันที่ (ไทย)': TrackerDB.formatThaiDateDisplay(d.date),
+        'ออเดอร์วันนั้น': d.orderCount,
+        'รวมสินค้า (ชิ้น)': d.totalUnits,
+        'รูปลาเบล LINE/เว็บ': d.labelPhotoCount,
+        'รูป LINE รออนุมัติ': d.pendingLineCount,
+        'ยิง QR แล้ว': d.qrScannedCount,
+        'ครบ 3 ทาง': d.verifiedAllCount,
+        'ครบ 3 ทาง (%)': `${d.verifiedPct}%`,
+        'ตกหล่น/ต้องตรวจ': d.issueCount
+      }));
+      const wsSummary = XLSX.utils.json_to_sheet(summaryRows);
+      XLSX.utils.book_append_sheet(wb, wsSummary, 'สรุปแยกรายวัน');
+    }
+
+    const prefix = state.viewMode === 'all' ? 'QueenCosy_Parcel_AllDays' : 'QueenCosy_Parcel_Daily';
+    XLSX.writeFile(wb, `${prefix}_${fileSuffix || state.activeDate}.xlsx`);
+  }
+
+  function renderDailyBreakdownTable() {
+    const tbody = $('daily-breakdown-tbody');
+    if (!tbody) return;
+    const rows = Array.isArray(state.dailyBreakdown) ? state.dailyBreakdown : [];
+    if (rows.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="7" class="px-4 py-4 text-center text-slate-400">ยังไม่มีข้อมูลรายวัน</td></tr>';
+      return;
+    }
+
+    tbody.innerHTML = rows.map((r) => {
+      const isActive = r.date === state.activeDate && state.viewMode === 'daily';
+      const rowCls = isActive ? 'bg-emerald-50/90 font-semibold' : 'hover:bg-slate-50';
+      const pendingBadge = r.pendingLineCount > 0
+        ? `<span class="ml-1 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-bold">+รอ ${r.pendingLineCount}</span>`
+        : '';
+      return `
+        <tr class="${rowCls}">
+          <td class="px-3 py-2 whitespace-nowrap">
+            <div class="font-bold text-slate-900">${escapeHtml(TrackerDB.formatThaiDateDisplay(r.date))}${isActive ? ' <span class="px-1.5 py-0.5 rounded bg-emerald-600 text-white text-[10px]">กำลังดู</span>' : ''}</div>
+            <div class="text-[10px] font-mono text-slate-400">${escapeHtml(r.date)}</div>
+          </td>
+          <td class="px-3 py-2 text-right font-mono font-bold text-slate-900">${r.orderCount.toLocaleString()}</td>
+          <td class="px-3 py-2 text-right font-mono font-bold text-indigo-700">${r.labelPhotoCount.toLocaleString()}${pendingBadge}</td>
+          <td class="px-3 py-2 text-right font-mono font-bold text-sky-700">${r.qrScannedCount.toLocaleString()}</td>
+          <td class="px-3 py-2 text-right font-mono font-bold text-emerald-700">${r.verifiedAllCount.toLocaleString()} <span class="text-[10px] text-slate-500">(${r.verifiedPct}%)</span></td>
+          <td class="px-3 py-2 text-right font-mono font-bold ${r.issueCount > 0 ? 'text-rose-600' : 'text-slate-400'}">${r.issueCount.toLocaleString()}</td>
+          <td class="px-3 py-2 text-center whitespace-nowrap">
+            <div class="inline-flex items-center gap-1.5">
+              <button data-select-day="${escapeHtml(r.date)}" class="px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-[11px] font-bold cursor-pointer transition">
+                ดูวันนี้
+              </button>
+              <button data-export-day="${escapeHtml(r.date)}" class="px-2.5 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-[11px] font-bold cursor-pointer transition" title="ดาวน์โหลดรายงาน Excel เฉพาะวันที่ ${escapeHtml(r.date)}">
+                📥 Excel
+              </button>
+            </div>
+          </td>
+        </tr>
+      `;
+    }).join('');
+
+    tbody.querySelectorAll('[data-select-day]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const d = btn.dataset.selectDay;
+        state.activeDate = d;
+        state.viewMode = 'daily';
+        const dateInput = $('active-date-input');
+        if (dateInput) dateInput.value = d;
+        const btnDaily = $('btn-view-daily');
+        const btnAll = $('btn-view-all');
+        if (btnDaily && btnAll) {
+          btnDaily.className = 'px-2.5 py-1 text-[11px] font-bold rounded-lg bg-emerald-600 text-white shadow transition cursor-pointer';
+          btnAll.className = 'px-2.5 py-1 text-[11px] font-semibold rounded-lg text-slate-300 hover:bg-slate-700 transition cursor-pointer';
+        }
+        refreshActiveDateData(true);
+      });
+    });
+
+    tbody.querySelectorAll('[data-export-day]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const d = btn.dataset.exportDay;
+        showToast(`⏳ กำลังดึงข้อมูลเฉพาะวันที่ ${TrackerDB.formatThaiDateDisplay(d)}...`);
+        const dayData = await TrackerDB.syncDailyDataFromCloud(d, undefined, undefined, { viewMode: 'daily' });
+        const items = dayData?.dailyOnly?.reconciled?.items || dayData?.reconciled?.items || [];
+        if (items.length === 0) {
+          alert(`ไม่พบรายการพัสดุของวันที่ ${d}`);
+          return;
+        }
+        const prevMode = state.viewMode;
+        state.viewMode = 'daily';
+        exportDailyReportExcel(items, d);
+        state.viewMode = prevMode;
+        showToast(`✅ ดึงรีพอร์ต Excel เฉพาะวันที่ ${TrackerDB.formatThaiDateDisplay(d)} สำเร็จ (${items.length} รายการ)`);
+      });
+    });
   }
 })();

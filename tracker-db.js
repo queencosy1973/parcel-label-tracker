@@ -1804,7 +1804,10 @@ ${skuHintList}
     fetchedAt: 0,
     qrScans: [],
     labelScans: [],
-    extraOrders: []
+    extraOrders: [],
+    qrOrdersByDate: {},
+    extraOrdersByDate: {},
+    labelScansByDate: {}
   };
 
   async function fetchCrossDateScansFromCloud(customUrl, customKey) {
@@ -1813,7 +1816,7 @@ ${skuHintList}
       return cachedCrossDateData;
     }
     try {
-      const query = 'production_batches?or=(batch_id.like.QC_PARCEL_DATA_*,batch_id.like.QC_LABEL_SCAN_*,batch_id.like.QC_LABEL_ORDERS_*)&select=batch_id,items_json,updated_at&order=updated_at.desc&limit=60';
+      const query = 'production_batches?or=(batch_id.like.QC_PARCEL_DATA_*,batch_id.like.QC_LABEL_SCAN_*,batch_id.like.QC_LABEL_ORDERS_*)&select=batch_id,items_json,updated_at&order=updated_at.desc&limit=90';
       const res = await supabaseRequest(query, { method: 'GET' }, customUrl, customKey);
       if (!res.ok) return cachedCrossDateData;
       const rows = await res.json();
@@ -1822,6 +1825,9 @@ ${skuHintList}
       const allQrScans = [];
       const allLabelScans = [];
       const allExtraOrders = [];
+      const qrOrdersByDate = {};
+      const extraOrdersByDate = {};
+      const labelScansByDate = {};
       const seenQrTrackings = new Set();
 
       for (const row of rows) {
@@ -1831,7 +1837,14 @@ ${skuHintList}
           : (row.items_json || {});
 
         if (bid.startsWith('QC_PARCEL_DATA_')) {
-          const batchDate = bid.replace('QC_PARCEL_DATA_', '');
+          const batchDate = bid.replace('QC_PARCEL_DATA_', '').slice(0, 10);
+          const ords = Array.isArray(parsed.orders) ? parsed.orders : [];
+          if (/^\d{4}-\d{2}-\d{2}$/.test(batchDate) && ords.length > 0) {
+            if (!qrOrdersByDate[batchDate]) qrOrdersByDate[batchDate] = [];
+            for (const o of ords) {
+              if (o) qrOrdersByDate[batchDate].push(Object.assign({}, o, { shipDate: o.shipDate || batchDate }));
+            }
+          }
           const scans = Array.isArray(parsed.scans) ? parsed.scans : [];
           for (const s of scans) {
             if (!s || s.isBlocked || s.isPulledBack) continue;
@@ -1845,18 +1858,31 @@ ${skuHintList}
             }
           }
         } else if (bid.startsWith('QC_LABEL_SCAN_')) {
+          const batchDate = bid.replace('QC_LABEL_SCAN_', '').slice(0, 10);
           const scans = Array.isArray(parsed.scans) ? parsed.scans : [];
           for (const ls of scans) {
-            if (ls) allLabelScans.push(ls);
+            if (ls) {
+              const dKey = (ls.scanDate || batchDate || '').slice(0, 10);
+              const normalizedLs = Object.assign({}, ls, { scanDate: dKey || batchDate });
+              allLabelScans.push(normalizedLs);
+              if (/^\d{4}-\d{2}-\d{2}$/.test(dKey)) {
+                if (!labelScansByDate[dKey]) labelScansByDate[dKey] = [];
+                labelScansByDate[dKey].push(normalizedLs);
+              }
+            }
           }
         } else if (bid.startsWith('QC_LABEL_ORDERS_')) {
-          const batchDate = bid.replace('QC_LABEL_ORDERS_', '');
+          const batchDate = bid.replace('QC_LABEL_ORDERS_', '').slice(0, 10);
           const ords = Array.isArray(parsed.orders) ? parsed.orders : [];
           for (const o of ords) {
             if (o) {
-              allExtraOrders.push(Object.assign({}, o, {
-                shipDate: o.shipDate || batchDate
-              }));
+              const dKey = (o.shipDate || batchDate || '').slice(0, 10);
+              const normalizedOrd = Object.assign({}, o, { shipDate: dKey || batchDate });
+              allExtraOrders.push(normalizedOrd);
+              if (/^\d{4}-\d{2}-\d{2}$/.test(dKey)) {
+                if (!extraOrdersByDate[dKey]) extraOrdersByDate[dKey] = [];
+                extraOrdersByDate[dKey].push(normalizedOrd);
+              }
             }
           }
         }
@@ -1866,7 +1892,10 @@ ${skuHintList}
         fetchedAt: now,
         qrScans: allQrScans,
         labelScans: deduplicateLabelScans(allLabelScans),
-        extraOrders: deduplicateOrderArray(allExtraOrders)
+        extraOrders: deduplicateOrderArray(allExtraOrders),
+        qrOrdersByDate,
+        extraOrdersByDate,
+        labelScansByDate
       };
       return cachedCrossDateData;
     } catch (e) {
@@ -1875,16 +1904,58 @@ ${skuHintList}
     }
   }
 
+  function buildDailyBreakdown(crossData, combinedQrScans, activeDate, activeDayOrders, activeDayLabelScans) {
+    const dateSet = new Set();
+    if (activeDate) dateSet.add(activeDate);
+    Object.keys(crossData.qrOrdersByDate || {}).forEach((d) => dateSet.add(d));
+    Object.keys(crossData.extraOrdersByDate || {}).forEach((d) => dateSet.add(d));
+    Object.keys(crossData.labelScansByDate || {}).forEach((d) => dateSet.add(d));
+
+    const sortedDates = Array.from(dateSet)
+      .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))
+      .sort((a, b) => b.localeCompare(a))
+      .slice(0, 35);
+
+    return sortedDates.map((d) => {
+      const dayOrders = d === activeDate
+        ? activeDayOrders
+        : deduplicateOrderArray([
+            ...((crossData.extraOrdersByDate && crossData.extraOrdersByDate[d]) || []),
+            ...((crossData.qrOrdersByDate && crossData.qrOrdersByDate[d]) || [])
+          ]);
+      const dayLabels = d === activeDate
+        ? activeDayLabelScans
+        : deduplicateLabelScans((crossData.labelScansByDate && crossData.labelScansByDate[d]) || []);
+
+      const rec = reconcileThreeWayStatus(dayOrders, combinedQrScans, dayLabels, d);
+      const s = rec.summary;
+      return {
+        date: d,
+        orderCount: s.totalOrders || 0,
+        totalUnits: s.totalUnits || 0,
+        labelPhotoCount: s.labelPhotoCount || 0,
+        pendingLineCount: s.pendingLineCount || 0,
+        qrScannedCount: s.qrScannedCount || 0,
+        verifiedAllCount: s.verifiedAllCount || 0,
+        photoOnlyCount: s.photoOnlyCount || 0,
+        qrOnlyCount: s.qrOnlyCount || 0,
+        orderPendingCount: s.orderPendingCount || 0,
+        unmatchedPhotoCount: s.unmatchedPhotoCount || 0,
+        issueCount: (s.photoOnlyCount || 0) + (s.qrOnlyCount || 0) + (s.unmatchedPhotoCount || 0) + (s.orderPendingCount || 0),
+        verifiedPct: s.totalOrders > 0 ? Math.round(((s.verifiedAllCount || 0) / s.totalOrders) * 100) : 0
+      };
+    }).filter((row) => row.orderCount > 0 || row.labelPhotoCount > 0 || row.pendingLineCount > 0 || row.date === activeDate);
+  }
+
   /**
-   * Fetches all 3 cloud rows for a given date AND cross-date QR scans / weekly orders:
-   * - QC_PARCEL_DATA_<date>   (Read-Only from daily-parcel-checker: orders + QR scans)
-   * - QC_PARCEL_DATA_*        (Cross-date QR scans so orders from 30/10 scanned on 31/10 or 02/11 always match!)
-   * - QC_LABEL_ORDERS_<date>  (Orders imported directly into parcel-label-tracker)
-   * - QC_LABEL_ORDERS_*       (Cross-date weekly orders so a label photo taken today matches any order uploaded for the week)
-   * - QC_LABEL_SCAN_<date>    (Label photo scans + follow-up tracking statuses)
+   * Fetches cloud rows for targetDate + cross-date QR scans & builds BOTH:
+   * - dailyOnly: Strictly orders & label photos for targetDate (Default view!)
+   * - allDays: Cumulative across all days (when user switches to "สะสมทั้งหมด")
+   * - dailyBreakdown: Per-day summary rows sorted newest-first for Daily Report table & 1-click daily Excel export
    */
-  async function syncDailyDataFromCloud(date, customUrl, customKey) {
+  async function syncDailyDataFromCloud(date, customUrl, customKey, options = {}) {
     const targetDate = date || getTodayString();
+    const viewMode = options.viewMode === 'all' ? 'all' : 'daily';
     const bParcel = `QC_PARCEL_DATA_${targetDate}`;
     const bLabelOrders = `QC_LABEL_ORDERS_${targetDate}`;
     const bLabelScan = `QC_LABEL_SCAN_${targetDate}`;
@@ -1912,12 +1983,18 @@ ${skuHintList}
               : (row.items_json || {});
 
             if (row.batch_id === bParcel) {
-              qrSystemOrders = Array.isArray(parsed.orders) ? parsed.orders : [];
+              qrSystemOrders = (Array.isArray(parsed.orders) ? parsed.orders : []).map((o) =>
+                Object.assign({}, o, { shipDate: o.shipDate || targetDate })
+              );
               sameDateQrScans = Array.isArray(parsed.scans) ? parsed.scans : [];
             } else if (row.batch_id === bLabelOrders) {
-              extraOrders = Array.isArray(parsed.orders) ? parsed.orders : [];
+              extraOrders = (Array.isArray(parsed.orders) ? parsed.orders : []).map((o) =>
+                Object.assign({}, o, { shipDate: o.shipDate || targetDate })
+              );
             } else if (row.batch_id === bLabelScan) {
-              labelScans = Array.isArray(parsed.scans) ? parsed.scans : [];
+              labelScans = (Array.isArray(parsed.scans) ? parsed.scans : []).map((s) =>
+                Object.assign({}, s, { scanDate: s.scanDate || targetDate })
+              );
             } else if (row.batch_id === bTruckLog) {
               truckLogs = Array.isArray(parsed.trucks) ? parsed.trucks : [];
             }
@@ -1925,13 +2002,7 @@ ${skuHintList}
         }
       }
 
-      // Carry forward all uploaded orders (QC_LABEL_ORDERS_*) and label photos (QC_LABEL_SCAN_*) continuously across days
-      // so orders uploaded on Nov 2 (500+ orders) continue to display and reconcile on Nov 3, Nov 4, Nov 5, etc.
-      const mergedOrders = deduplicateOrderArray([...(crossData.extraOrders || []), ...extraOrders]);
-      const cleanLabelScans = deduplicateLabelScans([...(crossData.labelScans || []), ...labelScans]);
-
-      // Merge same-date QR scans + cross-date QR scans from daily-parcel-checker strictly as a lookup reference
-      // (so they match against this system's orders & label photos without adding unrelated rows when orders are deleted)
+      // Cross-date QR scans strictly as lookup reference so next-morning scans always match!
       const sameDateQrTrackings = new Set(
         sameDateQrScans.map((s) => normalizeTracking(s.cleanTracking || s.trackingId || '')).filter(Boolean)
       );
@@ -1939,38 +2010,64 @@ ${skuHintList}
       const crossQrScans = (crossData.qrScans || [])
         .filter((s) => !sameDateQrTrackings.has(s.cleanTracking))
         .map((s) => Object.assign({}, s, { isCrossDateScan: true }));
-
       const combinedQrScans = [...lookupSameDateQrScans, ...crossQrScans];
-      const reconciled = reconcileThreeWayStatus(mergedOrders, combinedQrScans, cleanLabelScans, targetDate);
+
+      // 1. STRICT DAILY-ONLY DATASET (Orders from targetDate QC_LABEL_ORDERS + QC_PARCEL_DATA, Photos strictly from targetDate)
+      const dailyOrders = deduplicateOrderArray([...extraOrders, ...qrSystemOrders]);
+      const dailyLabelScans = deduplicateLabelScans(
+        labelScans.filter((s) => !s.scanDate || String(s.scanDate).slice(0, 10) === targetDate)
+      );
+      const dailyReconciled = reconcileThreeWayStatus(dailyOrders, combinedQrScans, dailyLabelScans, targetDate);
+
+      // 2. CUMULATIVE ALL-DAYS DATASET (Available when user switches to "สะสมทั้งหมด")
+      const allQrOrdersFlat = Object.values(crossData.qrOrdersByDate || {}).flat();
+      const allOrders = deduplicateOrderArray([...(crossData.extraOrders || []), ...allQrOrdersFlat, ...extraOrders, ...qrSystemOrders]);
+      const allLabelScans = deduplicateLabelScans([...(crossData.labelScans || []), ...labelScans]);
+      const allReconciled = reconcileThreeWayStatus(allOrders, combinedQrScans, allLabelScans, targetDate);
+
+      // 3. DAILY BREAKDOWN TABLE (Per-day metrics across recent days)
+      const dailyBreakdown = buildDailyBreakdown(crossData, combinedQrScans, targetDate, dailyOrders, dailyLabelScans);
+
+      const activeOrders = viewMode === 'all' ? allOrders : dailyOrders;
+      const activeLabels = viewMode === 'all' ? allLabelScans : dailyLabelScans;
+      const activeReconciled = viewMode === 'all' ? allReconciled : dailyReconciled;
 
       const result = {
         date: targetDate,
+        viewMode,
         qrSystemOrders,
-        extraOrders: mergedOrders,
-        orders: mergedOrders,
+        extraOrders: activeOrders,
+        orders: activeOrders,
         qrScans: combinedQrScans,
-        labelScans: cleanLabelScans,
+        labelScans: activeLabels,
         truckLogs,
-        reconciled
+        reconciled: activeReconciled,
+        dailyOnly: { orders: dailyOrders, labelScans: dailyLabelScans, reconciled: dailyReconciled },
+        allDays: { orders: allOrders, labelScans: allLabelScans, reconciled: allReconciled },
+        dailyBreakdown
       };
 
       await idbSet('daily_state', targetDate, result);
       return result;
     } catch (e) {
       console.warn('syncDailyDataFromCloud warning:', e);
-      const mergedOrders = deduplicateOrderArray(extraOrders);
-      const cleanLabelScans = deduplicateLabelScans(labelScans);
+      const dailyOrders = deduplicateOrderArray([...extraOrders, ...qrSystemOrders]);
+      const dailyLabelScans = deduplicateLabelScans(labelScans);
       const lookupSameDateQrScans = sameDateQrScans.map((s) => Object.assign({}, s, { isCrossDateScan: true }));
-      const reconciled = reconcileThreeWayStatus(mergedOrders, lookupSameDateQrScans, cleanLabelScans, targetDate);
+      const reconciled = reconcileThreeWayStatus(dailyOrders, lookupSameDateQrScans, dailyLabelScans, targetDate);
       return {
         date: targetDate,
+        viewMode,
         qrSystemOrders,
-        extraOrders,
-        orders: mergedOrders,
+        extraOrders: dailyOrders,
+        orders: dailyOrders,
         qrScans: lookupSameDateQrScans,
-        labelScans: cleanLabelScans,
+        labelScans: dailyLabelScans,
         truckLogs,
-        reconciled
+        reconciled,
+        dailyOnly: { orders: dailyOrders, labelScans: dailyLabelScans, reconciled },
+        allDays: { orders: dailyOrders, labelScans: dailyLabelScans, reconciled },
+        dailyBreakdown: []
       };
     }
   }

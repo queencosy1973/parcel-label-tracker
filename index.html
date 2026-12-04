@@ -42,6 +42,16 @@
       <!-- Date Controls & Cloud Sync Status -->
       <div class="flex flex-wrap items-center gap-2 sm:gap-3">
         <!-- Date Selector Pill -->
+        <!-- View Mode Switcher: Daily (Default) vs All-Days Cumulative -->
+        <div class="flex items-center bg-slate-800 border border-slate-700 rounded-xl p-1 gap-1" title="สลับดูเฉพาะข้อมูลของวันที่เลือก หรือสะสมทุกวันรวมกัน">
+          <button id="btn-view-daily" class="px-2.5 py-1 text-[11px] font-bold rounded-lg bg-emerald-600 text-white shadow transition cursor-pointer">
+            📅 รายวัน
+          </button>
+          <button id="btn-view-all" class="px-2.5 py-1 text-[11px] font-semibold rounded-lg text-slate-300 hover:bg-slate-700 transition cursor-pointer">
+            📚 รวมทุกวัน
+          </button>
+        </div>
+
         <div class="flex items-center bg-slate-800 border border-slate-700 rounded-xl p-1 gap-1">
           <button id="btn-prev-date" class="p-1.5 rounded-lg hover:bg-slate-700 text-slate-300 transition cursor-pointer" title="วันก่อนหน้า">
             <i data-lucide="chevron-left" class="w-4 h-4"></i>
@@ -244,6 +254,42 @@
 
       <!-- Pending LINE Bot Approval Banner & Daily Truck Pickup Summary Bar -->
       <div id="line-pending-and-truck-banner" class="hidden"></div>
+
+      <!-- Daily Report Breakdown Card (Per-Day Summary + 1-Click View/Export by Date) -->
+      <div id="daily-breakdown-card" class="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+        <div class="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-2">
+            <span class="w-7 h-7 rounded-lg bg-indigo-100 text-indigo-700 flex items-center justify-center font-bold">
+              <i data-lucide="calendar-days" class="w-4 h-4"></i>
+            </span>
+            <div>
+              <h3 class="text-xs sm:text-sm font-bold text-slate-900">รายงานสรุปแยกรายวัน (Daily Breakdown)</h3>
+              <p class="text-[11px] text-slate-500">เลือกดูเฉพาะข้อมูลของแต่ละวัน หรือกดดึงไฟล์ Excel แยกเฉพาะวันได้ทันที</p>
+            </div>
+          </div>
+          <button id="btn-toggle-daily-breakdown" class="px-2.5 py-1 rounded-lg bg-white border border-slate-300 text-slate-700 hover:bg-slate-100 text-[11px] font-bold cursor-pointer">
+            ซ่อน/แสดงตารางรายวัน
+          </button>
+        </div>
+        <div id="daily-breakdown-body" class="overflow-x-auto max-h-64 overflow-y-auto">
+          <table class="w-full text-left border-collapse text-xs">
+            <thead class="bg-slate-50/90 sticky top-0 text-[11px] text-slate-600 uppercase border-b border-slate-200">
+              <tr>
+                <th class="px-3 py-2 font-bold">วันที่</th>
+                <th class="px-3 py-2 font-bold text-right">ออเดอร์วันนั้น</th>
+                <th class="px-3 py-2 font-bold text-right">รูปลาเบล LINE/เว็บ</th>
+                <th class="px-3 py-2 font-bold text-right">ยิง QR แล้ว</th>
+                <th class="px-3 py-2 font-bold text-right">ครบ 3 ทาง</th>
+                <th class="px-3 py-2 font-bold text-right">ตกหล่น/รอตรวจ</th>
+                <th class="px-3 py-2 font-bold text-center">จัดการเฉพาะวัน</th>
+              </tr>
+            </thead>
+            <tbody id="daily-breakdown-tbody" class="divide-y divide-slate-100">
+              <tr><td colspan="7" class="px-4 py-4 text-center text-slate-400">กำลังโหลดสรุปรายวัน...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
 
       <!-- Filter Bar & Search -->
       <div class="bg-white rounded-2xl p-3.5 border border-slate-200 shadow-xs flex flex-wrap items-center justify-between gap-3">
@@ -1257,7 +1303,7 @@
     </div>
   </div>
 
-  <script src="tracker-db.js?v=2.1"></script>
-  <script src="app.js?v=2.1"></script>
+  <script src="tracker-db.js?v=2.2"></script>
+  <script src="app.js?v=2.2"></script>
 </body>
 </html>
