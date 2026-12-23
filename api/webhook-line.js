@@ -13,6 +13,7 @@
  *    - ⚠️ "ถ่ายรูปลาเบลแล้ว แต่ยังไม่ได้ยิง QR ในระบบ!" if QR is missing
  */
 const TrackerDB = require('../tracker-db.js');
+const CNReturnHandler = require('./cn-return-handler.js');
 
 const DEFAULT_LINE_CHANNEL_ID = '2012237600';
 const DEFAULT_LINE_CHANNEL_SECRET = '2964f7649d6233a5460a866f21f5b64b';
@@ -131,7 +132,10 @@ module.exports = async function handler(req, res) {
       return res.status(200).json({ ok: true, verified: true });
     }
 
-    const cloudCfg = await TrackerDB.fetchCloudConfig();
+    const [cloudCfg, cnConfig] = await Promise.all([
+      TrackerDB.fetchCloudConfig(),
+      CNReturnHandler.fetchCnConfig()
+    ]);
     let lineAccessToken = await resolveLineAccessToken(cloudCfg, false);
     const geminiApiKey = process.env.GEMINI_API_KEY || cloudCfg.geminiApiKey || '';
     const geminiModel = process.env.GEMINI_MODEL || cloudCfg.geminiModel || 'gemini-flash-latest';
@@ -141,9 +145,119 @@ module.exports = async function handler(req, res) {
 
       const msg = event.message;
       const replyToken = event.replyToken;
+      const source = event.source || {};
+      const groupId = source.groupId || source.roomId || '';
 
       // =======================================================================
-      // CASE 1: IMAGE MESSAGE (รูปถ่ายใบปะหน้าพัสดุที่ติดบนสินค้าจริง)
+      // CN GROUP REGISTRATION COMMAND: "#ตั้งกลุ่มCN"
+      // =======================================================================
+      if (msg.type === 'text' && CNReturnHandler.isRegisterCnGroupCommand(msg.text)) {
+        if (!groupId) {
+          await replyToLine(
+            replyToken,
+            lineAccessToken,
+            '⚠️ กรุณาพิมพ์คำสั่ง #ตั้งกลุ่มCN ภายในกลุ่ม LINE "กลุ่ม ของตีกลับ(CN)" เพื่อให้ระบบบันทึก Group ID ของกลุ่มครับ',
+            cloudCfg
+          );
+          continue;
+        }
+        const saved = await CNReturnHandler.saveCnConfig(
+          {
+            cnGroupId: groupId,
+            cnGroupRegisteredAt: new Date().toISOString()
+          },
+          'LINE Command (#ตั้งกลุ่มCN)'
+        );
+        if (saved && saved.ok) {
+          cnConfig.cnGroupId = groupId;
+          await replyToLine(
+            replyToken,
+            lineAccessToken,
+            [
+              '✅ ลงทะเบียนกลุ่ม "ของตีกลับ (CN)" สำเร็จเรียบร้อย!',
+              '━━━━━━━━━━━━━━',
+              `🆔 Group ID: ${groupId}`,
+              '📋 บันทึกลง Supabase Cloud (QC_CN_CONFIG_V1) แล้ว',
+              '━━━━━━━━━━━━━━',
+              '📸 ส่งรูปภาพในกลุ่มนี้ได้ทันที:',
+              '• ใบนำส่งสินค้าตีกลับ (เช่น BSLA) -> อ่านเลข Waybill ทุกแถวอัตโนมัติ',
+              '• รูปลาเบลบนตัวสินค้าตีกลับ -> จับคู่ใบนำส่งย้อนหลัง 14 วันอัตโนมัติ',
+              '• พิมพ์ "สรุปCN" เพื่อดูสรุปรอบสัปดาห์ปัจจุบัน',
+              '(กลุ่มส่งของขาออกเดิมยังคงทำงานแยกอิสระ 100% ครับ)'
+            ].join('\n'),
+            cloudCfg
+          );
+        } else {
+          await replyToLine(
+            replyToken,
+            lineAccessToken,
+            '⚠️ บันทึกการตั้งค่ากลุ่ม CN ไม่สำเร็จ กรุณาลองพิมพ์ #ตั้งกลุ่มCN อีกครั้งครับ',
+            cloudCfg
+          );
+        }
+        continue;
+      }
+
+      const isCnGroup = Boolean(groupId && cnConfig.cnGroupId && groupId === cnConfig.cnGroupId);
+
+      // =======================================================================
+      // RETURN CN GROUP ROUTING (แยกเส้นทางอิสระ 100% จากกลุ่มส่งของขาออกเดิม)
+      // =======================================================================
+      if (isCnGroup) {
+        if (msg.type === 'image') {
+          if (!lineAccessToken) continue;
+
+          let imgRes = await fetch(`https://api-data.line.me/v2/bot/message/${encodeURIComponent(msg.id)}/content`, {
+            method: 'GET',
+            headers: { 'Authorization': `Bearer ${lineAccessToken}` }
+          });
+
+          if (imgRes.status === 401) {
+            lineAccessToken = await resolveLineAccessToken(cloudCfg, true);
+            if (lineAccessToken) {
+              imgRes = await fetch(`https://api-data.line.me/v2/bot/message/${encodeURIComponent(msg.id)}/content`, {
+                method: 'GET',
+                headers: { 'Authorization': `Bearer ${lineAccessToken}` }
+              });
+            }
+          }
+
+          if (!imgRes.ok) {
+            await replyToLine(
+              replyToken,
+              lineAccessToken,
+              `⚠️ ดึงรูปภาพจาก LINE ไม่สำเร็จ (HTTP ${imgRes.status}) กรุณาส่งรูปใหม่อีกครั้งครับ`,
+              cloudCfg
+            );
+            continue;
+          }
+
+          const contentType = imgRes.headers.get('content-type') || 'image/jpeg';
+          const arrayBuf = await imgRes.arrayBuffer();
+          const base64Data = Buffer.from(arrayBuf).toString('base64');
+
+          const cnOutcome = await CNReturnHandler.handleCnImageBuffer(base64Data, contentType, {
+            geminiApiKey,
+            geminiModel,
+            senderName: 'กลุ่ม ของตีกลับ(CN)'
+          });
+
+          if (cnOutcome && cnOutcome.replyText) {
+            await replyToLine(replyToken, lineAccessToken, cnOutcome.replyText, cloudCfg);
+          }
+          continue;
+        }
+
+        if (msg.type === 'text' && CNReturnHandler.isCnSummaryCommand(msg.text)) {
+          const summaryReply = await CNReturnHandler.handleCnSummaryCommand();
+          await replyToLine(replyToken, lineAccessToken, summaryReply, cloudCfg);
+        }
+        // Do not pass CN group events into outbound parcel-label-tracker flow
+        continue;
+      }
+
+      // =======================================================================
+      // CASE 1: IMAGE MESSAGE (รูปถ่ายใบปะหน้าพัสดุที่ติดบนสินค้าจริง — กลุ่มส่งของเดิม 100%)
       // =======================================================================
       if (msg.type === 'image') {
         if (!lineAccessToken) {
