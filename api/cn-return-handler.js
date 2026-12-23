@@ -20,6 +20,7 @@ const DEFAULT_GEMINI_MODEL = TrackerDB.DEFAULT_GEMINI_MODEL || 'gemini-flash-lat
 
 const CN_CONFIG_BATCH_ID = 'QC_CN_CONFIG_V1';
 const CROSS_DAY_MATCH_WINDOW_DAYS = 14;
+const DEDUP_LOOKBACK_DAYS = 60;
 
 async function supabaseRequest(path, options = {}) {
   const url = process.env.SUPABASE_URL || SUPABASE_URL;
@@ -466,9 +467,10 @@ async function fetchCnBatchById(batchId) {
 async function fetchRecentCnManifests(windowDays = CROSS_DAY_MATCH_WINDOW_DAYS, refDate = '') {
   const today = refDate || getTodayString();
   const minDate = adjustDateString(today, -(windowDays - 1));
+  const limitCount = Math.max(30, Math.min(90, windowDays + 15));
   try {
     const res = await supabaseRequest(
-      `production_batches?batch_id=like.QC_CN_MANIFEST_*&select=batch_id,items_json,updated_at&order=batch_id.desc&limit=30`,
+      `production_batches?batch_id=like.QC_CN_MANIFEST_*&select=batch_id,items_json,updated_at&order=batch_id.desc&limit=${limitCount}`,
       { method: 'GET' }
     );
     if (!res.ok) return [];
@@ -498,9 +500,10 @@ async function fetchRecentCnManifests(windowDays = CROSS_DAY_MATCH_WINDOW_DAYS, 
 async function fetchRecentCnScans(windowDays = CROSS_DAY_MATCH_WINDOW_DAYS, refDate = '') {
   const today = refDate || getTodayString();
   const minDate = adjustDateString(today, -(windowDays - 1));
+  const limitCount = Math.max(30, Math.min(90, windowDays + 15));
   try {
     const res = await supabaseRequest(
-      `production_batches?batch_id=like.QC_CN_SCAN_*&select=batch_id,items_json,updated_at&order=batch_id.desc&limit=30`,
+      `production_batches?batch_id=like.QC_CN_SCAN_*&select=batch_id,items_json,updated_at&order=batch_id.desc&limit=${limitCount}`,
       { method: 'GET' }
     );
     if (!res.ok) return [];
@@ -527,6 +530,96 @@ async function fetchRecentCnScans(windowDays = CROSS_DAY_MATCH_WINDOW_DAYS, refD
   }
 }
 
+// ===========================================================================
+// 3B. STRICT QUALITY GATE & CROSS-DAY ANTI-DUPLICATE ENGINE
+// ===========================================================================
+
+function isValidTrackingCode(code) {
+  const clean = normalizeTracking(code);
+  if (!clean || clean.length < 8) return false;
+  if (/^(UNKNOWN|NULL|NONE|N\/A|ERROR|TEST|0+|12345678+)$/i.test(clean)) return false;
+  if (!/\d{4,}/.test(clean)) return false;
+  return true;
+}
+
+function assessLabelReadability(labelData, ocrError) {
+  if (ocrError) {
+    return { readable: false, reason: 'ระบบ AI ประมวลผลภาพไม่สำเร็จ' };
+  }
+  const l = labelData || {};
+  const trk = normalizeTracking(l.cleanTracking || l.trackingNo || '');
+  const wb = normalizeTracking(l.cleanWaybill || l.waybillNo || '');
+  const ord = normalizeOrderId(l.cleanOrderId || l.orderId || '');
+  const hasValidTrk = isValidTrackingCode(trk) || isValidTrackingCode(wb);
+
+  if (!hasValidTrk) {
+    return { readable: false, reason: 'ไม่พบเลข Tracking / Waybill ที่สมบูรณ์บนใบลาเบล' };
+  }
+  if (String(l.confidence || '').toUpperCase() === 'LOW' && !ord) {
+    return { readable: false, reason: 'ภาพไม่ชัดเจนหรือบาร์โค้ด/ตัวเลขเลือน (ความมั่นใจต่ำ)' };
+  }
+  return { readable: true, reason: '' };
+}
+
+function findDuplicateScanAcrossHistory(labelData, historicalScans = []) {
+  const l = labelData || {};
+  const cleanTrk = normalizeTracking(l.cleanTracking || l.trackingNo || '');
+  const cleanWb = normalizeTracking(l.cleanWaybill || l.waybillNo || '');
+  if (!cleanTrk && !cleanWb) return { isDuplicate: false, existingScan: null };
+
+  for (const s of (historicalScans || [])) {
+    if (!s) continue;
+    const sTrk = normalizeTracking(s.cleanTracking || s.trackingNo || '');
+    const sWb = normalizeTracking(s.cleanWaybill || s.waybillNo || '');
+    const match =
+      (cleanTrk && (sTrk === cleanTrk || sWb === cleanTrk)) ||
+      (cleanWb && (sTrk === cleanWb || sWb === cleanWb));
+    if (match) {
+      return { isDuplicate: true, existingScan: s };
+    }
+  }
+  return { isDuplicate: false, existingScan: null };
+}
+
+function partitionManifestDuplicates(items = [], historicalManifests = []) {
+  const existingMap = new Map();
+  (historicalManifests || []).forEach((m) => {
+    if (!m) return;
+    const mDate = m.date || '';
+    (Array.isArray(m.items) ? m.items : []).forEach((it) => {
+      const wb = normalizeTracking(it && (it.cleanWaybill || it.waybillNo));
+      if (wb && !existingMap.has(wb)) {
+        existingMap.set(wb, { date: mDate, carrier: m.carrier || '' });
+      }
+    });
+  });
+
+  const newItems = [];
+  const duplicateItems = [];
+  const seenInCurrent = new Set();
+
+  (items || []).forEach((it) => {
+    if (!it) return;
+    const wb = normalizeTracking(it.cleanWaybill || it.waybillNo || '');
+    if (!isValidTrackingCode(wb)) return;
+    if (seenInCurrent.has(wb)) return;
+    seenInCurrent.add(wb);
+
+    if (existingMap.has(wb)) {
+      const prev = existingMap.get(wb);
+      duplicateItems.push(Object.assign({}, it, {
+        cleanWaybill: wb,
+        existingDate: prev.date,
+        existingCarrier: prev.carrier
+      }));
+    } else {
+      newItems.push(Object.assign({}, it, { cleanWaybill: wb }));
+    }
+  });
+
+  return { newItems, duplicateItems };
+}
+
 async function recordCnManifest(manifestData, imageDataUrl, options = {}) {
   const targetDate = options.date || getTodayString();
   const nowTime = getNowTimeString();
@@ -534,6 +627,42 @@ async function recordCnManifest(manifestData, imageDataUrl, options = {}) {
   const imgId = `CNM-${Date.now()}-${rand3}`;
   const manifestId = `MAN-${Date.now()}-${rand3}`;
   const senderName = options.senderName || 'กลุ่ม ของตีกลับ(CN)';
+
+  const rawItems = Array.isArray(manifestData && manifestData.items) ? manifestData.items : [];
+  if (rawItems.length === 0) {
+    return {
+      saved: false,
+      rejectedReason: 'UNREADABLE_MANIFEST',
+      manifest: manifestData || { date: targetDate, items: [] },
+      newItems: [],
+      duplicateItems: [],
+      matchedCount: 0,
+      unmatchedCount: 0
+    };
+  }
+
+  // Strict Cross-Day Anti-Duplicate Check across past 60 days
+  const [historicalManifests, recentScans] = await Promise.all([
+    fetchRecentCnManifests(DEDUP_LOOKBACK_DAYS, targetDate),
+    fetchRecentCnScans(CROSS_DAY_MATCH_WINDOW_DAYS, targetDate)
+  ]);
+
+  const { newItems, duplicateItems } = partitionManifestDuplicates(rawItems, historicalManifests);
+
+  // If ALL waybills in this sheet already exist -> REJECT completely! Do NOT save duplicate!
+  if (newItems.length === 0) {
+    return {
+      saved: false,
+      rejectedReason: duplicateItems.length > 0 ? 'ALL_DUPLICATE' : 'UNREADABLE_MANIFEST',
+      manifest: Object.assign({ date: targetDate }, manifestData, { items: [] }),
+      newItems: [],
+      duplicateItems,
+      totalReadCount: rawItems.length,
+      declaredTotalCount: parseInt(manifestData.declaredTotalCount, 10) || 0,
+      matchedCount: 0,
+      unmatchedCount: 0
+    };
+  }
 
   if (imageDataUrl) {
     await saveCnImageToCloud(imgId, imageDataUrl, {
@@ -563,9 +692,9 @@ async function recordCnManifest(manifestData, imageDataUrl, options = {}) {
     carrier: manifestData.carrier || 'BEST Express',
     driverName: manifestData.driverName || '',
     vehiclePlate: manifestData.vehiclePlate || '',
-    declaredTotalCount: manifestData.declaredTotalCount || manifestData.items.length,
-    totalRows: manifestData.items.length,
-    items: manifestData.items || [],
+    declaredTotalCount: manifestData.declaredTotalCount || rawItems.length,
+    totalRows: newItems.length,
+    items: newItems,
     notes: manifestData.notes || '',
     sourceChannel: options.sourceChannel || 'LINE_CN_GROUP',
     senderName,
@@ -601,7 +730,6 @@ async function recordCnManifest(manifestData, imageDataUrl, options = {}) {
   });
 
   // Check 14-day cross-day label scans to report instant match counts
-  const recentScans = await fetchRecentCnScans(CROSS_DAY_MATCH_WINDOW_DAYS, targetDate);
   const scannedSet = new Set();
   recentScans.forEach((s) => {
     const t1 = normalizeTracking(s.cleanTracking || s.trackingNo || '');
@@ -613,14 +741,20 @@ async function recordCnManifest(manifestData, imageDataUrl, options = {}) {
   });
 
   let matchedCount = 0;
-  (manifestEntry.items || []).forEach((it) => {
+  newItems.forEach((it) => {
     if (scannedSet.has(it.cleanWaybill)) matchedCount++;
   });
 
   return {
+    saved: true,
+    rejectedReason: '',
     manifest: manifestEntry,
+    newItems,
+    duplicateItems,
+    totalReadCount: rawItems.length,
+    declaredTotalCount: parseInt(manifestData.declaredTotalCount, 10) || 0,
     matchedCount,
-    unmatchedCount: Math.max(0, manifestEntry.items.length - matchedCount)
+    unmatchedCount: Math.max(0, newItems.length - matchedCount)
   };
 }
 
@@ -630,6 +764,37 @@ async function recordCnLabelScan(labelData, imageDataUrl, options = {}) {
   const rand3 = Math.floor(Math.random() * 900 + 100);
   const imgId = `CNL-${Date.now()}-${rand3}`;
   const senderName = options.senderName || 'กลุ่ม ของตีกลับ(CN)';
+
+  // 1. Strict Quality Gate: Reject unreadable/incomplete labels (DO NOT pollute DB!)
+  const quality = assessLabelReadability(labelData, options.ocrError);
+  if (!quality.readable) {
+    return {
+      saved: false,
+      rejectedReason: 'UNREADABLE_LABEL',
+      unreadableReason: quality.reason,
+      scan: labelData || {},
+      isMatched: false,
+      isDuplicate: false
+    };
+  }
+
+  // 2. Strict Cross-Day Anti-Duplicate Gate (60-day lookback — NEVER insert duplicate!)
+  const [historicalScans, recentManifests] = await Promise.all([
+    fetchRecentCnScans(DEDUP_LOOKBACK_DAYS, targetDate),
+    fetchRecentCnManifests(CROSS_DAY_MATCH_WINDOW_DAYS, targetDate)
+  ]);
+
+  const dupCheck = findDuplicateScanAcrossHistory(labelData, historicalScans);
+  if (dupCheck.isDuplicate) {
+    return {
+      saved: false,
+      rejectedReason: 'DUPLICATE_LABEL',
+      isDuplicate: true,
+      existingScan: dupCheck.existingScan,
+      scan: labelData,
+      isMatched: false
+    };
+  }
 
   const batchId = `QC_CN_SCAN_${targetDate}`;
   const existingBatch = await fetchCnBatchById(batchId);
@@ -641,13 +806,7 @@ async function recordCnLabelScan(labelData, imageDataUrl, options = {}) {
   const cleanWb = normalizeTracking(labelData.cleanWaybill || labelData.waybillNo || cleanTrk);
   const cleanRef = normalizeTracking(labelData.referenceTrackingNo || '');
   const cleanOrd = normalizeOrderId(labelData.cleanOrderId || labelData.orderId || '');
-
-  const existingIdx = existingScans.findIndex((s) =>
-    (cleanTrk && normalizeTracking(s.cleanTracking || s.trackingNo) === cleanTrk) ||
-    (cleanOrd && !cleanTrk && normalizeOrderId(s.cleanOrderId || s.orderId) === cleanOrd)
-  );
-  const existingScan = existingIdx !== -1 ? existingScans[existingIdx] : null;
-  const scanId = existingScan ? existingScan.id : `CNSCAN-${Date.now()}-${rand3}`;
+  const scanId = `CNSCAN-${Date.now()}-${rand3}`;
 
   if (imageDataUrl) {
     await saveCnImageToCloud(imgId, imageDataUrl, {
@@ -660,8 +819,7 @@ async function recordCnLabelScan(labelData, imageDataUrl, options = {}) {
     });
   }
 
-  // 14-day cross-day match against QC_CN_MANIFEST_*
-  const recentManifests = await fetchRecentCnManifests(CROSS_DAY_MATCH_WINDOW_DAYS, targetDate);
+  // 3. 14-day cross-day match against QC_CN_MANIFEST_*
   let matchedManifest = null;
   let matchedManifestItem = null;
 
@@ -683,25 +841,25 @@ async function recordCnLabelScan(labelData, imageDataUrl, options = {}) {
     scanDate: targetDate,
     weekId: getIsoWeekId(targetDate),
     scanTime: nowTime,
-    firstScanTime: existingScan ? (existingScan.firstScanTime || existingScan.scanTime || nowTime) : nowTime,
+    firstScanTime: nowTime,
     trackingNo: cleanTrk || cleanWb,
     cleanTracking: cleanTrk || cleanWb,
     waybillNo: (matchedManifestItem && matchedManifestItem.cleanWaybill) || cleanWb || cleanTrk,
     cleanWaybill: (matchedManifestItem && matchedManifestItem.cleanWaybill) || cleanWb || cleanTrk,
     referenceTrackingNo: cleanRef,
-    orderId: cleanOrd || (existingScan && existingScan.orderId) || '',
-    cleanOrderId: cleanOrd || (existingScan && existingScan.cleanOrderId) || '',
+    orderId: cleanOrd || '',
+    cleanOrderId: cleanOrd || '',
     carrier: labelData.carrier || (matchedManifest && matchedManifest.carrier) || 'ไม่ระบุขนส่ง',
     platform: labelData.platform || 'ทั่วไป',
-    sku: labelData.sku || (existingScan && existingScan.sku) || '',
-    productName: labelData.productName || (existingScan && existingScan.productName) || '',
+    sku: labelData.sku || '',
+    productName: labelData.productName || '',
     qty: labelData.qty || 1,
-    customerName: labelData.customerName || (existingScan && existingScan.customerName) || '',
-    province: labelData.province || (existingScan && existingScan.province) || '',
+    customerName: labelData.customerName || '',
+    province: labelData.province || '',
     confidence: labelData.confidence || 'HIGH',
     notes: labelData.notes || '',
-    labelImgId: imageDataUrl ? imgId : (existingScan ? existingScan.labelImgId : ''),
-    hasCloudImage: Boolean(imageDataUrl || (existingScan && existingScan.hasCloudImage)),
+    labelImgId: imageDataUrl ? imgId : '',
+    hasCloudImage: Boolean(imageDataUrl),
     matchedManifestId: matchedManifest ? matchedManifest.id : '',
     matchedManifestDate: matchedManifest ? matchedManifest.date : '',
     matchedManifestImgId: matchedManifest ? (matchedManifest.manifestImgId || '') : '',
@@ -710,9 +868,7 @@ async function recordCnLabelScan(labelData, imageDataUrl, options = {}) {
     updatedAt: new Date().toISOString()
   };
 
-  const nextScans = existingIdx !== -1
-    ? existingScans.map((s, idx) => (idx === existingIdx ? scanEntry : s))
-    : [...existingScans, scanEntry];
+  const nextScans = [...existingScans, scanEntry];
 
   const payload = {
     batch_id: batchId,
@@ -740,11 +896,13 @@ async function recordCnLabelScan(labelData, imageDataUrl, options = {}) {
   });
 
   return {
+    saved: true,
+    rejectedReason: '',
     scan: scanEntry,
     isMatched: Boolean(matchedManifest),
     matchedManifest,
     matchedManifestDate: matchedManifest ? matchedManifest.date : '',
-    isDuplicate: Boolean(existingScan)
+    isDuplicate: false
   };
 }
 
@@ -753,29 +911,67 @@ async function recordCnLabelScan(labelData, imageDataUrl, options = {}) {
 // ===========================================================================
 
 function buildManifestReplyText(result) {
+  if (result.rejectedReason === 'UNREADABLE_MANIFEST') {
+    return [
+      `❌ บอทอ่านเลข Waybill จากใบนำส่งนี้ไม่สำเร็จ!`,
+      `━━━━━━━━━━━━━━`,
+      `📸 กรุณาถ่ายรูป/ส่งไฟล์ "ใบนำส่งสินค้าตีกลับ (BSLA)" ให้ชัดเจน เต็มแผ่น ไม่เบลอ แล้วส่งเข้ามาใหม่อีกครั้งครับ`,
+      `⛔ (ระบบยังไม่บันทึกรูปนี้ เพื่อป้องกันข้อมูลผิดพลาด)`
+    ].join('\n');
+  }
+
+  const dups = Array.isArray(result.duplicateItems) ? result.duplicateItems : [];
+  if (result.rejectedReason === 'ALL_DUPLICATE') {
+    const dupLines = dups.slice(0, 20).map((d, i) =>
+      `${i + 1}. ${d.cleanWaybill}${d.existingDate ? ` (เคยลง ${TrackerDB.formatThaiDateDisplay(d.existingDate)})` : ''}`
+    );
+    return [
+      `🚫 แจ้งเตือนใบนำส่งซ้ำทั้งหมด! (ระบบไม่บันทึกซ้ำ)`,
+      `━━━━━━━━━━━━━━`,
+      `📋 เลข Waybill ทั้ง ${dups.length} รายการในใบนี้มีอยู่ในระบบแล้ว:`,
+      ...dupLines,
+      dups.length > 20 ? `... และอีก ${dups.length - 20} รายการ` : null,
+      `━━━━━━━━━━━━━━`,
+      `⛔ ระบบคัดกรองข้อมูลซ้ำออกให้เรียบร้อยแล้ว ไม่มีการลงซ้ำครับ`
+    ].filter(Boolean).join('\n');
+  }
+
   const m = result.manifest;
   const items = Array.isArray(m.items) ? m.items : [];
+  const declared = parseInt(result.declaredTotalCount || m.declaredTotalCount, 10) || 0;
+  const totalRead = parseInt(result.totalReadCount, 10) || (items.length + dups.length);
+  const countMismatchLine = declared > 0 && totalRead !== declared
+    ? `⚠️ คำเตือน: ท้ายใบระบุ ${declared} ชิ้น แต่ AI อ่านเลขได้ ${totalRead} รายการ — กรุณาตรวจเช็กความครบถ้วนหรือถ่ายส่งใหม่ครับ!`
+    : null;
+
   const headerLines = [
-    `📋 บันทึก "ใบนำส่งสินค้าตีกลับ (Return Manifest)" สำเร็จ!`,
+    dups.length > 0
+      ? `📋 บันทึก "ใบนำส่งสินค้าตีกลับ" สำเร็จ (คัดกรองเลขซ้ำออก ${dups.length} รายการ)`
+      : `📋 บันทึก "ใบนำส่งสินค้าตีกลับ (Return Manifest)" สำเร็จ!`,
     `━━━━━━━━━━━━━━`,
     `📅 วันที่รับเข้า: ${TrackerDB.formatThaiDateDisplay(m.date)}`,
     `🚚 ขนส่ง: ${m.carrier || '-'}`,
     (m.driverName || m.vehiclePlate)
       ? `👤 คนขับ/ผู้ส่ง: ${m.driverName || '-'}${m.vehiclePlate ? ` • 🪪 ทะเบียน: ${m.vehiclePlate}` : ''}`
       : null,
-    `📦 อ่านเลขพัสดุ (Waybill) ได้ทั้งหมด: ${items.length} รายการ`,
+    `📦 บันทึกเลข Waybill ใหม่ทั้งหมด: ${items.length} รายการ`,
+    countMismatchLine,
     `━━━━━━━━━━━━━━`
   ].filter(Boolean);
 
-  const waybillLines = [];
-  if (items.length === 0) {
-    waybillLines.push('⚠️ AI ไม่พบเลข Waybill ในตาราง กรุณาตรวจสอบรูปบนหน้าเว็บ Return CN Tracker');
-  } else {
-    items.forEach((it, i) => {
-      const remarkPart = it.remark ? ` (${it.remark})` : '';
-      waybillLines.push(`${i + 1}. ${it.cleanWaybill}${remarkPart}`);
-    });
-  }
+  const waybillLines = items.map((it, i) => {
+    const remarkPart = it.remark ? ` (${it.remark})` : '';
+    return `${i + 1}. ${it.cleanWaybill}${remarkPart}`;
+  });
+
+  const dupSection = dups.length > 0
+    ? [
+        `━━━━━━━━━━━━━━`,
+        `🚫 คัดกรองเลขซ้ำออก (ห้ามนำลงซ้ำ): ${dups.length} รายการ`,
+        ...dups.slice(0, 10).map((d) => `• ${d.cleanWaybill}${d.existingDate ? ` (เคยลง ${TrackerDB.formatThaiDateDisplay(d.existingDate)})` : ''}`),
+        dups.length > 10 ? `... และซ้ำอีก ${dups.length - 10} รายการ` : null
+      ].filter(Boolean)
+    : [];
 
   const footerLines = [
     `━━━━━━━━━━━━━━`,
@@ -783,37 +979,59 @@ function buildManifestReplyText(result) {
     `⏳ รอถ่ายรูปลาเบลบนตัวสินค้า: ${result.unmatchedCount} รายการ`
   ];
 
-  const fullText = [...headerLines, ...waybillLines, ...footerLines].join('\n');
+  const fullText = [...headerLines, ...waybillLines, ...dupSection, ...footerLines].join('\n');
   if (fullText.length <= 4800) return fullText;
   return fullText.slice(0, 4700) + `\n... (แสดงเพิ่มเติมทั้งหมดบนเว็บ Return CN Tracker)`;
 }
 
 function buildLabelReplyText(result, ocrError) {
-  if (ocrError) {
+  if (ocrError || result.rejectedReason === 'UNREADABLE_LABEL') {
+    const reason = result.unreadableReason || (ocrError ? String(ocrError.message || '').slice(0, 90) : 'อ่านเลข Tracking บนใบลาเบลไม่ชัด');
     return [
-      `📸 บันทึกรูปลาเบลสินค้าตีกลับแล้ว`,
-      `⚠️ AI อ่านข้อมูลอัตโนมัติไม่สำเร็จ (${String(ocrError.message || '').slice(0, 80)})`,
-      `กรุณาตรวจสอบรูปและกรอกเลขพัสดุบนหน้าเว็บ Return CN Tracker ครับ`
+      `❌ บอทอ่านใบลาเบลนี้ไม่ออก / ข้อมูลไม่สมบูรณ์!`,
+      `━━━━━━━━━━━━━━`,
+      `⚠️ สาเหตุ: ${reason}`,
+      `📸 กรุณาถ่ายรูป "ใบลาเบลที่สมบูรณ์" ให้เห็นบาร์โค้ดและเลข Tracking ชัดเจน (ไม่เบลอ ไม่พับ ไม่ย้อนแสง) แล้วส่งมาใหม่อีกครั้งครับ`,
+      `⛔ (ระบบยังไม่บันทึกรูปนี้ลงฐานข้อมูล เพื่อป้องกันข้อมูลผิดพลาด)`
     ].join('\n');
+  }
+
+  if (result.rejectedReason === 'DUPLICATE_LABEL' || result.isDuplicate) {
+    const ex = result.existingScan || {};
+    const trk = (result.scan && (result.scan.trackingNo || result.scan.cleanTracking)) || ex.trackingNo || '-';
+    const prevDate = ex.scanDate ? TrackerDB.formatThaiDateDisplay(ex.scanDate) : 'ก่อนหน้านี้';
+    const prevTime = ex.firstScanTime || ex.scanTime ? ` เวลา ${String(ex.firstScanTime || ex.scanTime).slice(0, 5)} น.` : '';
+    return [
+      `🚫 แจ้งเตือนข้อมูลซ้ำ! (ระบบคัดกรองออกแล้ว ไม่บันทึกซ้ำ)`,
+      `━━━━━━━━━━━━━━`,
+      `🔢 เลขพัสดุ: ${trk}`,
+      ex.orderId ? `🧾 Order ID: ${ex.orderId}` : null,
+      `📅 เคยบันทึกไว้แล้วเมื่อ: ${prevDate}${prevTime}`,
+      `━━━━━━━━━━━━━━`,
+      `⛔ ห้ามนำข้อมูลซ้ำลงระบบ (ข้อมูลเดิมยังคงอยู่ในระบบเรียบร้อยครับ)`
+    ].filter(Boolean).join('\n');
   }
 
   const s = result.scan;
   const matchLine = result.isMatched
     ? `✅ จับคู่ตรงกับใบนำส่งแล้ว${result.matchedManifestDate ? ` (ใบนำส่งวันที่ ${TrackerDB.formatThaiDateDisplay(result.matchedManifestDate)})` : ''}`
-    : `⚠️ ยังไม่พบเลขนี้ในใบนำส่งตีกลับ (ตรวจสอบย้อนหลัง ${CROSS_DAY_MATCH_WINDOW_DAYS} วันแล้ว)`;
+    : `⚠️ จับคู่กับใบนำส่งไม่ได้! ยังไม่พบเลขนี้ในใบนำส่งตีกลับย้อนหลัง ${CROSS_DAY_MATCH_WINDOW_DAYS} วัน\n💡 กรุณาตรวจสอบว่าส่งใบนำส่ง (BSLA) รอบนี้เข้ามาแล้วหรือยัง หรือตรวจเลขพัสดุบนลาเบลอีกครั้งครับ`;
+
+  const missingInfoHint = (!s.orderId && !s.sku)
+    ? `ℹ️ หมายเหตุ: อ่าน Order ID / รุ่นสินค้าไม่ได้ (หากลาเบลขาด/เลือน แอดมินสามารถรีเช็กเติมเพิ่มบนหน้าเว็บได้ครับ)`
+    : null;
 
   const lines = [
-    result.isDuplicate
-      ? `🔄 อัปเดตรูปลาเบลสินค้าตีกลับ (ซ้ำเลขเดิม)`
-      : `🏷️ บันทึกรูปลาเบลสินค้าตีกลับสำเร็จ!`,
+    `🏷️ บันทึกรูปลาเบลสินค้าตีกลับสำเร็จ!`,
     `━━━━━━━━━━━━━━`,
-    `🔢 Tracking / Waybill: ${s.trackingNo || 'อ่านไม่ชัด (รอตรวจบนเว็บ)'}`,
+    `🔢 Tracking / Waybill: ${s.trackingNo || '-'}`,
     s.referenceTrackingNo ? `🔗 อ้างอิงเลขเดิม: ${s.referenceTrackingNo}` : null,
     `🧾 Order ID: ${s.orderId || '-'}`,
     `🚚 ขนส่ง: ${s.carrier || '-'} (${s.platform || 'ทั่วไป'})`,
     `🛋 รุ่น/SKU: ${s.sku || '-'} (x${s.qty || 1})`,
     `━━━━━━━━━━━━━━`,
-    matchLine
+    matchLine,
+    missingInfoHint
   ].filter(Boolean);
 
   return lines.join('\n');
@@ -885,19 +1103,19 @@ async function handleCnImageBuffer(base64Data, contentType, { geminiApiKey, gemi
     classified = await classifyAndExtractCnImageWithGemini(base64Data, contentType, geminiApiKey, geminiModel);
   } catch (err) {
     ocrError = err;
-    classified = {
-      imageCategory: 'RETURN_LABEL',
-      labelData: normalizeReturnLabelResult({
-        trackingNo: '',
-        sku: 'รอตรวจสอบรูปบนหน้าเว็บ Return CN Tracker',
-        confidence: 'LOW',
-        notes: err.message
-      })
+    return {
+      category: 'UNREADABLE',
+      result: { saved: false, rejectedReason: 'UNREADABLE_LABEL', unreadableReason: `AI ประมวลผลไม่สำเร็จ (${String(err.message || '').slice(0, 70)})` },
+      replyText: buildLabelReplyText({ rejectedReason: 'UNREADABLE_LABEL', unreadableReason: 'ระบบ AI อ่านภาพไม่สำเร็จชั่วคราว' }, err)
     };
   }
 
   if (classified.imageCategory === 'OTHER') {
-    return { category: 'OTHER', replyText: '' };
+    return {
+      category: 'OTHER',
+      result: { saved: false, rejectedReason: 'OTHER_IMAGE' },
+      replyText: ''
+    };
   }
 
   if (classified.imageCategory === 'RETURN_MANIFEST') {
@@ -914,7 +1132,8 @@ async function handleCnImageBuffer(base64Data, contentType, { geminiApiKey, gemi
 
   const labelResult = await recordCnLabelScan(classified.labelData, imageDataUrl, {
     sourceChannel: 'LINE_CN_GROUP',
-    senderName: senderName || 'กลุ่ม ของตีกลับ(CN)'
+    senderName: senderName || 'กลุ่ม ของตีกลับ(CN)',
+    ocrError
   });
   return {
     category: 'RETURN_LABEL',
@@ -926,10 +1145,15 @@ async function handleCnImageBuffer(base64Data, contentType, { geminiApiKey, gemi
 module.exports = {
   CN_CONFIG_BATCH_ID,
   CROSS_DAY_MATCH_WINDOW_DAYS,
+  DEDUP_LOOKBACK_DAYS,
   getTodayString,
   getIsoWeekId,
   isRegisterCnGroupCommand,
   isCnSummaryCommand,
+  isValidTrackingCode,
+  assessLabelReadability,
+  findDuplicateScanAcrossHistory,
+  partitionManifestDuplicates,
   fetchCnConfig,
   saveCnConfig,
   classifyAndExtractCnImageWithGemini,
