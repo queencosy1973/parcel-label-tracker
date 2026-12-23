@@ -198,7 +198,22 @@ module.exports = async function handler(req, res) {
         continue;
       }
 
-      const isCnGroup = Boolean(groupId && cnConfig.cnGroupId && groupId === cnConfig.cnGroupId);
+      const forwardedAsCn = String((req.headers && (req.headers['x-qc-return-cn'] || req.headers['X-QC-Return-CN'])) || '') === '1';
+      const isCnGroup = Boolean((groupId && cnConfig.cnGroupId && groupId === cnConfig.cnGroupId) || forwardedAsCn);
+
+      // Auto-register cnGroupId on first forwarded event from "กลุ่ม ของตีกลับ(CN)" if not registered yet
+      if (forwardedAsCn && groupId && !cnConfig.cnGroupId) {
+        try {
+          const autoSaved = await CNReturnHandler.saveCnConfig(
+            {
+              cnGroupId: groupId,
+              cnGroupRegisteredAt: new Date().toISOString()
+            },
+            'Auto-Registered via บอทรับบิล Router'
+          );
+          if (autoSaved && autoSaved.ok) cnConfig.cnGroupId = groupId;
+        } catch (e) {}
+      }
 
       // =======================================================================
       // RETURN CN GROUP ROUTING (แยกเส้นทางอิสระ 100% จากกลุ่มส่งของขาออกเดิม)
